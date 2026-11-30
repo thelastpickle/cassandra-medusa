@@ -95,21 +95,24 @@ def _clear_staging(staging_dir):
 
 
 def _clear_replay_settings(properties_path, staging_dir):
-    """Remove the replay properties written by Medusa and their staged segments."""
+    """Blank Medusa's replay properties and remove their staged segments."""
     try:
         lines = properties_path.read_bytes().splitlines(keepends=True)
     except FileNotFoundError:
         return
 
     replay_keys = (b"restore_directories=", b"restore_command=", b"restore_point_in_time=")
-    remaining = [
-        line for line in lines
-        if not (line.startswith(replay_keys) and line.partition(b"=")[2].strip())
-    ]
-    if remaining != lines:
+    cleared = []
+    for line in lines:
+        key, separator, value = line.partition(b"=")
+        if line.startswith(replay_keys) and value.strip():
+            # Cassandra rejects a properties file with no entries.
+            line = key + separator + b"\n"
+        cleared.append(line)
+    if cleared != lines:
         # Keep the replay settings until staging is clear so a failed cleanup can be retried.
         _clear_staging(staging_dir)
-        properties_path.write_bytes(b"".join(remaining))
+        properties_path.write_bytes(b"".join(cleared))
 
 
 def main():

@@ -307,7 +307,13 @@ def test_pending_restore_writes_replay_only_properties(
 
 
 @pytest.mark.parametrize('rollback', [False, True], ids=['matching-key', 'standard-rollback'])
-def test_archiving_disabled_clears_stale_replay_settings(entrypoint, files, restore_io, mapping, monkeypatch, rollback):
+@pytest.mark.parametrize(
+    'custom_properties', [b'', b'# Keep this setting\r\nprecision=MICROSECONDS\r\n'],
+    ids=['replay-only', 'with-custom-settings'],
+)
+def test_archiving_disabled_clears_stale_replay_settings(
+    entrypoint, files, restore_io, mapping, monkeypatch, rollback, custom_properties,
+):
     write_config(files, enabled='false')
     monkeypatch.setenv('POD_NAME', 'target-0')
     monkeypatch.setenv('RESTORE_MAPPING', json.dumps(mapping))
@@ -315,11 +321,12 @@ def test_archiving_disabled_clears_stale_replay_settings(entrypoint, files, rest
     restore_io.find_segments.return_value = []
     entrypoint.main()
 
-    assert 'restore_point_in_time' in read_properties(files.properties)
+    replay_properties = read_properties(files.properties)
+    assert set(replay_properties) == {'restore_directories', 'restore_command', 'restore_point_in_time'}
     files.marker.write_text(f'{RESTORE_KEY}\n')
     (files.staging / 'CommitLog-7-100.log').touch()
-    custom_properties = b'# Keep this setting\r\nprecision=MICROSECONDS\r\n'
-    files.properties.write_bytes(files.properties.read_bytes() + custom_properties)
+    if custom_properties:
+        files.properties.write_bytes(files.properties.read_bytes() + custom_properties)
     restore_io.storage_cls.reset_mock()
     restore_io.download.reset_mock()
     if rollback:
@@ -329,12 +336,17 @@ def test_archiving_disabled_clears_stale_replay_settings(entrypoint, files, rest
 
     entrypoint.main()
 
-    assert files.properties.read_bytes() == custom_properties
     assert not files.staging.exists()
     assert not files.spool.exists()
     assert files.marker.read_text() == f'{RESTORE_KEY}\n'
     restore_io.storage_cls.assert_not_called()
     restore_io.download.assert_not_called()
+    if files.properties.exists():
+        remaining_properties = read_properties(files.properties)
+        assert remaining_properties, 'Cassandra rejects an existing properties file with zero entries'
+        assert not any(remaining_properties.get(key) for key in replay_properties)
+    if custom_properties:
+        assert files.properties.read_bytes().endswith(custom_properties)
 
 
 def test_pending_restore_with_missing_cutoff_keeps_staging(entrypoint, files, restore_io, mapping, monkeypatch):

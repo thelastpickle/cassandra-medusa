@@ -420,7 +420,7 @@ docker-entrypoint.sh (MEDUSA_MODE=RESTORE)
 - When `pitr.enabled` is `true`, archiving configuration is always maintained in `commitlog_archiving.properties` so Cassandra can continuously archive commitlogs once running.
 - A pending PITR restore (a `pitr` block, a nonempty `RESTORE_KEY`, a participating pod, and a missing or different `.last-restore` key) writes replay settings even when `pitr.enabled = false` or the `[pitr]` section is absent. An out-of-place target replays its mapped source node's segments from the shared storage prefix.
 - With archiving enabled and no pending PITR restore, the entrypoint writes only `archive_command`.
-- With archiving disabled or unset and no pending PITR restore, the entrypoint clears staging and removes stale `restore_directories`, `restore_command`, and `restore_point_in_time` written by Medusa. Blank defaults and other properties are preserved. If no replay settings have values, the entrypoint returns without changing files.
+- With archiving disabled or unset and no pending PITR restore, the entrypoint clears staging and blanks any populated `restore_directories`, `restore_command`, and `restore_point_in_time` values written by Medusa. Keeping the keys follows Cassandra's defaults and avoids leaving a properties file with zero entries, which Cassandra rejects at startup when assertions are enabled. Other properties are preserved. If the replay values are already blank or missing, the entrypoint returns without changing files.
 - The config directory is a shared volume mounted across initContainers and the Cassandra container, so Medusa can write there directly.
 
 During a PITR restore with archiving disabled or unset, the generated properties contain the replay settings.
@@ -596,7 +596,7 @@ def main():
 
 **Cleanup and Safety Guarantees:**
 1. `medusa.service.grpc.pitr_restore` resets staging when archiving is enabled, a PITR restore is pending, or stale replay settings are cleared.
-2. When Medusa skips a restore, it removes stale replay settings from `commitlog_archiving.properties` before Cassandra starts. This cleanup requires the init container to run. `.last-restore` records successful Medusa preparation before Cassandra starts and does not confirm that Cassandra applied and flushed the replay.
+2. When Medusa skips PITR replay, it clears stale replay values in `commitlog_archiving.properties` before Cassandra starts. This cleanup requires the init container to run. `.last-restore` records successful Medusa preparation before Cassandra starts and does not confirm that Cassandra applied and flushed the replay.
 3. If a pod crashes during step 1 or step 2, .last-restore has not been written (step 3 runs last). On restart, step 2 empties the staging directory and everything re-runs idempotently.
 4. Once Cassandra starts, `restore_command` moves each staged segment into the commitlog directory, so the staging directory is empty after a completed replay. The segments are not lost on a Cassandra crash before the replay completes: Cassandra deletes a restored segment only after the whole replay has been applied and flushed, and until then the segment sits in the commitlog directory, where the next start replays it (§6.4, "Cassandra crashes during replay").
 5. Step 1 (`restore_node_locally()`) removes the contents of the Cassandra hints directory on every node, so hints stored by surviving peers during the DC stop cannot be replayed after the restore and bring back rows written after `target_timestamp`.
@@ -932,7 +932,7 @@ A single Cassandra crash during replay is not one of these cases: the segments `
 1. Inspect Cassandra logs on the failing pod to confirm the replay error (e.g. `CommitLogReplayer` exception, missing segment file, checksum mismatch).
 2. Trigger a standard (non-PITR) restore of the base snapshot with a fresh `RESTORE_KEY` (or update `RESTORE_MAPPING` without the `pitr` block).
 3. The rolling restart proceeds. `restore.py` runs `restore_backup()` for the base snapshot. With archiving enabled, `medusa.service.grpc.pitr_restore` resets staging and writes archiving-only `commitlog_archiving.properties`.
-4. With archiving disabled or unset, the init container removes any stale Medusa replay settings and clears the associated staging directory when those settings are present.
+4. With archiving disabled or unset, the init container blanks any stale Medusa replay values and clears the associated staging directory when those values are present.
 5. The cluster is operational at the base snapshot point in time. Plan a subsequent PITR attempt once the segment gap is resolved (re-archive or accept the data loss window).
 
 **Path (b) — Retry with an adjusted target timestamp (use when the target fell in a gap where archiving was not yet active or segments were not yet uploaded)**
