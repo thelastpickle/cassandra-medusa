@@ -66,13 +66,16 @@ jobs:
         java-version: '11.0.25'
         architecture: x64
     - name: Setup Poetry
-      uses: snok/install-poetry@v1
+      uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263 # v1.4.2
       with:
         version: 2.3.3
     - name: Install dependencies
+      env:
+        POETRY_INSTALLER_ONLY_BINARY: ':all:'
       run: |
         poetry install
-        poetry run pip install git+https://github.com/riptano/ccm.git
+        poetry run pip install --only-binary :all: --no-binary ccm \
+          "git+https://github.com/riptano/ccm.git@18b4dcffdced4b3183dd99a22c78e4b4d567c697"
 
     - name: Check that no [pitr] section is in the config used by non-PITR tests
       run: |
@@ -119,7 +122,7 @@ jobs:
         (
           cd ~/.ccm/repository/4.1.9/lib
           rm cassandra-driver-core-3.11.0-shaded.jar
-          wget https://repo1.maven.org/maven2/com/datastax/cassandra/cassandra-driver-core/3.11.5/cassandra-driver-core-3.11.5-shaded.jar
+          wget --max-redirect=0 https://repo1.maven.org/maven2/com/datastax/cassandra/cassandra-driver-core/3.11.5/cassandra-driver-core-3.11.5-shaded.jar
         )
         ./run_integration_tests.sh -v --exclude-pitr --no-coverage --cassandra-version=4.1.9 \
           2>&1 | tee regression-pitr-disabled/integration_regression.txt
