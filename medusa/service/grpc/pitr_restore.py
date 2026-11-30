@@ -87,6 +87,34 @@ def stage_commitlogs(config, source_address, backup_name):
         )
 
 
+def _clear_staging(staging_dir):
+    try:
+        shutil.rmtree(staging_dir)
+    except FileNotFoundError:
+        pass
+
+
+def _clear_replay_settings(properties_path, staging_dir):
+    """Blank Medusa's replay properties and remove their staged segments."""
+    try:
+        lines = properties_path.read_bytes().splitlines(keepends=True)
+    except FileNotFoundError:
+        return
+
+    replay_keys = (b"restore_directories=", b"restore_command=", b"restore_point_in_time=")
+    cleared = []
+    for line in lines:
+        key, separator, value = line.partition(b"=")
+        if line.startswith(replay_keys) and value.strip():
+            # Cassandra rejects a properties file with no entries.
+            line = key + separator + b"\n"
+        cleared.append(line)
+    if cleared != lines:
+        # Keep the replay settings until staging is clear so a failed cleanup can be retried.
+        _clear_staging(staging_dir)
+        properties_path.write_bytes(b"".join(cleared))
+
+
 def main():
     """Prepare the local commitlogs and properties before Cassandra starts."""
     if len(sys.argv) < 2:
@@ -110,36 +138,33 @@ def main():
         and pod_participates(mapping, os.getenv("POD_NAME"))
     )
 
-    if not is_pitr_enabled(config):
-        if is_pitr_restore:
-            logging.error("PITR restore requested, but PITR is disabled")
-            sys.exit(1)
-
-        logging.info("PITR is disabled. Skipping commitlog configuration")
+    properties_path = Path(config.cassandra.config_file).parent / "commitlog_archiving.properties"
+    staging_dir = Path(config.pitr.commitlog_staging_dir)
+    archive_enabled = is_pitr_enabled(config)
+    if not archive_enabled and not is_pitr_restore:
+        _clear_replay_settings(properties_path, staging_dir)
+        logging.info("PITR archiving is disabled and no restore is pending")
         return
 
-    staging_dir = Path(config.pitr.commitlog_staging_dir)
-    try:
-        shutil.rmtree(staging_dir)
-    except FileNotFoundError:
-        pass
+    if is_pitr_restore:
+        target_timestamp_s = get_pitr_target_timestamp_s(pitr_mapping)
+        source_address = resolve_node_address(mapping, config)
+        backup_name = pitr_mapping["node_backups"][source_address]
+
+    _clear_staging(staging_dir)
     staging_dir.mkdir(parents=True)
-    # Cassandra's archive_command links into the spool, and fails (losing the segment) if the directory is missing
-    # before the sidecar has created it. Cassandra runs archive_command as its own uid, which may differ from this
-    # init container's, so it needs write access to the directory.
-    spool_dir = Path(config.pitr.commitlog_spool_dir)
-    spool_dir.mkdir(parents=True, exist_ok=True)
-    spool_dir.chmod(0o777)
     # Cassandra runs restore_command (/bin/mv) as its own uid and has to unlink the staged segments from this
     # directory, which the init container may have created under a different uid.
     staging_dir.chmod(0o777)
 
-    archive_command = f"/bin/ln %path {config.pitr.commitlog_spool_dir}/%name"
+    archive_command = None
+    if archive_enabled:
+        # Cassandra needs a writable spool before the sidecar starts so it can archive the first segment.
+        spool_dir = Path(config.pitr.commitlog_spool_dir)
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        spool_dir.chmod(0o777)
+        archive_command = f"/bin/ln %path {config.pitr.commitlog_spool_dir}/%name"
     if is_pitr_restore:
-        source_address = resolve_node_address(mapping, config)
-        backup_name = pitr_mapping["node_backups"][source_address]
-        target_timestamp_s = get_pitr_target_timestamp_s(pitr_mapping)
-
         stage_commitlogs(config, source_address, backup_name)
 
         properties = generate_commitlog_archiving_properties(
@@ -152,7 +177,6 @@ def main():
             archive_command=archive_command,
         )
 
-    properties_path = Path(config.cassandra.config_file).parent / "commitlog_archiving.properties"
     properties_path.write_text(properties, encoding="utf-8")
 
 
