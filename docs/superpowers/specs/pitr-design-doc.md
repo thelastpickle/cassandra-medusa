@@ -177,7 +177,7 @@ commitlog_restore_grace_period_seconds = 3600
 
 `commitlog_spool_dir` must be on the same filesystem (volume) as Cassandra's commitlog directory (`/var/lib/cassandra/commitlog`) — hardlinks cannot cross filesystem boundaries. Defaulting to `/var/lib/cassandra/commitlog_spool_dir` ensures it resides on the persistent Cassandra data mount. In Kubernetes, this is shared between the Cassandra container and the Medusa sidecar.
 
-`commitlog_staging_dir` specifies the local staging directory (default: `/var/lib/cassandra/medusa_commitlog_staging`) where the `medusa.service.grpc.pitr_restore` entrypoint downloads commitlog segments from object storage during a PITR restore. Residing directly on the Cassandra persistent data volume, it leverages the volume's high capacity. The entrypoint resets staging when archiving is enabled or a PITR restore is pending.
+`commitlog_staging_dir` specifies the local staging directory (default: `/var/lib/cassandra/medusa_commitlog_staging`) where the `medusa.service.grpc.pitr_restore` entrypoint downloads commitlog segments from object storage during a PITR restore. Residing directly on the Cassandra persistent data volume, it leverages the volume's high capacity. The entrypoint resets staging when archiving is enabled, a PITR restore is pending, or stale replay settings need cleanup.
 
 `commitlog_restore_grace_period_seconds` (default: `3600`, i.e. 1 hour) sets the upper-bound grace period applied when selecting commit log segments during a restore. At restore time, the `medusa.service.grpc.pitr_restore` entrypoint calls `find_next_backup(storage, fqdn, base_backup)` (from `medusa/pitr_utils.py`) to locate the earliest backup whose `snapshot_time > base_backup.snapshot_time`. When found, the upper bound for segment fetch is `next_backup.snapshot_time + commitlog_restore_grace_period_seconds`. This handles async upload lag: segments belonging to the restore window may still be in flight when the next backup snapshot starts, so a conservative window beyond the next snapshot time ensures they are captured. When there is no subsequent backup, `upper_bound_s` falls back to `time.time()` (the current wall clock) — avoiding an unbounded scan while still capturing any segments that have been uploaded since the base snapshot.
 
@@ -230,7 +230,7 @@ A missing Cassandra commitlog directory is not an error. Cassandra creates it in
 
 Any other `OSError` (permission denied, for example) also raises `RuntimeError`, with a message that names the real error rather than the device-mismatch text.
 
-The `medusa-restore` init container (`medusa.service.grpc.pitr_restore`) creates the spool directory before it writes `commitlog_archiving.properties`, so Cassandra's `archive_command` can link into it from the first segment, even while the sidecar is not up yet.
+When archiving is enabled, the `medusa-restore` init container (`medusa.service.grpc.pitr_restore`) creates the spool directory before it writes `commitlog_archiving.properties`, so Cassandra's `archive_command` can link into it from the first segment, even while the sidecar is not up yet.
 
 Because `CommitLogArchiver` is initialized in [`Server.serve()`](../../../medusa/service/grpc/server.py:66) when `pitr.enabled = true`, this exception is intentionally unhandled at startup: it **fails fast and crashes Medusa immediately** (causing the sidecar container/process to exit with a non-zero code). This guarantees that filesystem misconfigurations cannot go unnoticed or run in a silently degraded state where Cassandra's `archive_command` would later fail with `EXDEV`. `Server.serve()` does not catch `RuntimeError`; the exception propagates uncaught out of `serve()` to the process entry point, which exits with a non-zero code — this is the intended crash-fast behaviour.
 
@@ -396,11 +396,11 @@ docker-entrypoint.sh (MEDUSA_MODE=RESTORE)
   |
   |-- 2. PITR & Archiving properties step (medusa.service.grpc.pitr_restore) [AFTER STEP 1 SUCCEEDS OR SKIPS]
   |     |-- read .last-restore and determine whether this pod has a pending PITR restore
-  |     |-- return successfully if archiving is off and no PITR restore is pending
+  |     |-- if archiving is off and no PITR restore is pending, clear stale replay settings and staging if needed, then return
   |     |-- for a pending PITR restore, validate the cutoff and resolve the source node and base backup
   |     |-- reset the staging directory (/var/lib/cassandra/medusa_commitlog_staging)
   |     |-- for a pending PITR restore, download source segments and include replay settings
-  |     |-- include archive_command when local archiving is enabled
+  |     |-- when local archiving is enabled, prepare the spool directory and include archive_command
   |     +-- write commitlog_archiving.properties
   |
   +-- 3. write RESTORE_KEY > .last-restore only if a restore was needed and steps 1 and 2 succeeded
@@ -420,7 +420,7 @@ docker-entrypoint.sh (MEDUSA_MODE=RESTORE)
 - When `pitr.enabled` is `true`, archiving configuration is always maintained in `commitlog_archiving.properties` so Cassandra can continuously archive commitlogs once running.
 - A pending PITR restore (a `pitr` block, a nonempty `RESTORE_KEY`, a participating pod, and a missing or different `.last-restore` key) writes replay settings even when `pitr.enabled = false` or the `[pitr]` section is absent. An out-of-place target replays its mapped source node's segments from the shared storage prefix.
 - With archiving enabled and no pending PITR restore, the entrypoint writes only `archive_command`.
-- With archiving disabled or unset and no pending PITR restore, the entrypoint returns successfully and leaves staging and any existing properties file untouched.
+- With archiving disabled or unset and no pending PITR restore, the entrypoint clears staging and removes stale `restore_directories`, `restore_command`, and `restore_point_in_time` written by Medusa. Blank defaults and other properties are preserved. If no replay settings have values, the entrypoint returns without changing files.
 - The config directory is a shared volume mounted across initContainers and the Cassandra container, so Medusa can write there directly.
 
 During a PITR restore with archiving disabled or unset, the generated properties contain the replay settings.
@@ -497,19 +497,18 @@ print("true" if restore_needed else "false")
 
 The shell passes the `.last-restore` path as `sys.argv[3]`, so both steps use the same file. If omitted, the command defaults to `/var/lib/cassandra/.last-restore`.
 
-`resolve_node_address` lives in `restore.py` and is shared with `restore_backup()`. The entrypoint reads `.last-restore` to decide whether replay is pending and reads `pitr.enabled` to decide whether to configure archiving. `stage_commitlogs()` passes the selected base backup’s `started` time as `after_snapshot_time_s` (before the segment-selection helper applies its safety margin), and the next backup’s `snapshot_time` plus the configured grace period as the upper bound (or the current time when no next backup exists).
+`resolve_node_address` lives in `restore.py` and is shared with `restore_backup()`. The entrypoint compares `.last-restore` with `RESTORE_KEY` to decide whether Medusa needs to prepare replay and reads `pitr.enabled` to decide whether to configure archiving. `stage_commitlogs()` passes the selected base backup’s `started` time as `after_snapshot_time_s` (before the segment-selection helper applies its safety margin), and the next backup’s `snapshot_time` plus the configured grace period as the upper bound (or the current time when no next backup exists).
 
 ```python
 import logging
 import os
-import shutil
 import sys
 from pathlib import Path
 
 from medusa.config import is_pitr_enabled
 from medusa.pitr_utils import generate_commitlog_archiving_properties, get_pitr_target_timestamp_s
 from medusa.service.grpc.pitr_restore import (
-    load_restore_mapping, pod_participates, read_last_restore_key, stage_commitlogs,
+    _clear_replay_settings, _clear_staging, load_restore_mapping, pod_participates, read_last_restore_key, stage_commitlogs,
 )
 from medusa.service.grpc.restore import (
     configure_console_logging, create_config, get_pitr_mapping, resolve_node_address,
@@ -539,9 +538,12 @@ def main():
         and pod_participates(mapping, os.getenv("POD_NAME"))
     )
 
+    properties_path = Path(config.cassandra.config_file).parent / "commitlog_archiving.properties"
+    staging_dir = Path(config.pitr.commitlog_staging_dir)
     archive_enabled = is_pitr_enabled(config)
     if not archive_enabled and not is_pitr_restore:
-        logging.info("PITR is disabled. Skipping commitlog configuration")
+        _clear_replay_settings(properties_path, staging_dir)
+        logging.info("PITR archiving is disabled and no restore is pending")
         return
 
     if is_pitr_restore:
@@ -549,24 +551,18 @@ def main():
         source_address = resolve_node_address(mapping, config)
         backup_name = pitr_mapping["node_backups"][source_address]
 
-    staging_dir = Path(config.pitr.commitlog_staging_dir)
-    try:
-        shutil.rmtree(staging_dir)
-    except FileNotFoundError:
-        pass
+    _clear_staging(staging_dir)
     staging_dir.mkdir(parents=True)
-    # Cassandra's archive_command links into the spool, and fails (losing the segment) if the directory is missing
-    # before the sidecar has created it. Cassandra runs archive_command as its own uid, which may differ from this
-    # init container's, so it needs write access to the directory.
-    spool_dir = Path(config.pitr.commitlog_spool_dir)
-    spool_dir.mkdir(parents=True, exist_ok=True)
-    spool_dir.chmod(0o777)
     # Cassandra runs restore_command (/bin/mv) as its own uid and has to unlink the staged segments from this
     # directory, which the init container may have created under a different uid.
     staging_dir.chmod(0o777)
 
     archive_command = None
     if archive_enabled:
+        # Cassandra needs a writable spool before the sidecar starts so it can archive the first segment.
+        spool_dir = Path(config.pitr.commitlog_spool_dir)
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        spool_dir.chmod(0o777)
         archive_command = f"/bin/ln %path {config.pitr.commitlog_spool_dir}/%name"
     if is_pitr_restore:
         stage_commitlogs(config, source_address, backup_name)
@@ -581,7 +577,6 @@ def main():
             archive_command=archive_command,
         )
 
-    properties_path = Path(config.cassandra.config_file).parent / "commitlog_archiving.properties"
     properties_path.write_text(properties, encoding="utf-8")
 ```
 
@@ -593,15 +588,15 @@ def main():
 | Pod crash mid-download (step 2) | Not yet written | Both steps re-run on restart. Correct |
 | Pod crash after step 1, before step 2 ends | Not yet written | Both steps re-run (SSTable restore repeats; it is idempotent) |
 | Pod restart with matching restore key, archiving enabled | Match | Skips the SSTable restore, resets staging, and writes archiving-only properties |
-| Pod restart with matching restore key, archiving disabled or unset | Match | Skips the SSTable restore and commitlog staging |
+| Init container runs again with matching restore key, archiving disabled or unset | Match | Skips the SSTable restore. Clears stale replay settings and any remaining staged segments if replay properties still exist |
 | New PITR restore job, archiving disabled or unset | No match (new `RESTORE_KEY`) | Restores SSTables, downloads source segments, writes replay-only properties, and records the key |
 | New restore job, PITR enabled | No match (new `RESTORE_KEY`) | Full execution. Correct |
 | Pending PITR restore with an invalid timestamp | No match | Preflight fails before the SSTable restore or staging cleanup |
-| `RESTORE_KEY` empty, `pitr` in mapping | n/a | `is_pitr_restore` is `False`; archiving-only properties if PITR is enabled, otherwise no file changes; `.last-restore` not written |
+| `RESTORE_KEY` empty, `pitr` in mapping | n/a | `is_pitr_restore` is `False`. Writes archiving-only properties if enabled, otherwise clears stale replay settings if present. `.last-restore` is not written |
 
 **Cleanup and Safety Guarantees:**
-1. `medusa.service.grpc.pitr_restore` resets staging when archiving is enabled or a PITR restore is pending.
-2. With PITR enabled, `medusa.service.grpc.pitr_restore` maintains `commitlog_archiving.properties`: when restore is skipped (`.last-restore` matches `$RESTORE_KEY`), restore settings (`restore_directories`, `restore_point_in_time`) are excluded from `commitlog_archiving.properties` while archiving settings remain active.
+1. `medusa.service.grpc.pitr_restore` resets staging when archiving is enabled, a PITR restore is pending, or stale replay settings are cleared.
+2. When Medusa skips a restore, it removes stale replay settings from `commitlog_archiving.properties` before Cassandra starts. This cleanup requires the init container to run. `.last-restore` records successful Medusa preparation before Cassandra starts and does not confirm that Cassandra applied and flushed the replay.
 3. If a pod crashes during step 1 or step 2, .last-restore has not been written (step 3 runs last). On restart, step 2 empties the staging directory and everything re-runs idempotently.
 4. Once Cassandra starts, `restore_command` moves each staged segment into the commitlog directory, so the staging directory is empty after a completed replay. The segments are not lost on a Cassandra crash before the replay completes: Cassandra deletes a restored segment only after the whole replay has been applied and flushed, and until then the segment sits in the commitlog directory, where the next start replays it (§6.4, "Cassandra crashes during replay").
 5. Step 1 (`restore_node_locally()`) removes the contents of the Cassandra hints directory on every node, so hints stored by surviving peers during the DC stop cannot be replayed after the restore and bring back rows written after `target_timestamp`.
@@ -936,8 +931,8 @@ A single Cassandra crash during replay is not one of these cases: the segments `
 
 1. Inspect Cassandra logs on the failing pod to confirm the replay error (e.g. `CommitLogReplayer` exception, missing segment file, checksum mismatch).
 2. Trigger a standard (non-PITR) restore of the base snapshot with a fresh `RESTORE_KEY` (or update `RESTORE_MAPPING` without the `pitr` block).
-3. The rolling restart proceeds. `restore.py` runs `restore_backup()` for the base snapshot, followed by `medusa.service.grpc.pitr_restore` writing archiving-only `commitlog_archiving.properties` (or no properties if PITR is disabled).
-4. After a completed replay, staging is empty because `restore_command` moves each segment into Cassandra's commitlog directory. With archiving enabled, the initContainer clears any remaining staging files during the standard restore. With archiving disabled or unset, the next PITR restore clears staging before downloading segments.
+3. The rolling restart proceeds. `restore.py` runs `restore_backup()` for the base snapshot. With archiving enabled, `medusa.service.grpc.pitr_restore` resets staging and writes archiving-only `commitlog_archiving.properties`.
+4. With archiving disabled or unset, the init container removes any stale Medusa replay settings and clears the associated staging directory when those settings are present.
 5. The cluster is operational at the base snapshot point in time. Plan a subsequent PITR attempt once the segment gap is resolved (re-archive or accept the data loss window).
 
 **Path (b) — Retry with an adjusted target timestamp (use when the target fell in a gap where archiving was not yet active or segments were not yet uploaded)**

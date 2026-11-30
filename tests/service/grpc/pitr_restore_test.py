@@ -184,7 +184,8 @@ def test_disabled_pitr_without_pending_restore_leaves_files_untouched(
     files.staging.mkdir()
     old_segment = files.staging / 'old.log'
     old_segment.write_bytes(b'previous segment')
-    files.properties.write_text('previous properties\n')
+    default_properties = 'archive_command=\nrestore_directories=\nrestore_command=\nrestore_point_in_time=\n'
+    files.properties.write_text(default_properties)
     if restore_state == 'unmapped-pod':
         mapping['in_place'] = False
         monkeypatch.setenv('POD_NAME', 'unmapped')
@@ -196,7 +197,7 @@ def test_disabled_pitr_without_pending_restore_leaves_files_untouched(
 
     assert files.marker.read_text() == marker_value
     assert old_segment.read_bytes() == b'previous segment'
-    assert files.properties.read_text() == 'previous properties\n'
+    assert files.properties.read_text() == default_properties
     assert not files.spool.exists()
     assert_no_storage_access(restore_io)
     restore_io.generate_properties.assert_not_called()
@@ -296,12 +297,44 @@ def test_pending_restore_writes_replay_only_properties(
 
     restore_io.storage.get_node_backup.assert_called_once_with(fqdn='source-node.example', name='mapped-backup')
     restore_io.download.assert_called_once_with(restore_io.storage, segments, staging_dir)
-    assert files.staging.is_dir()
+    assert files.staging.stat().st_mode & 0o777 == 0o777
+    assert not files.spool.exists()
     assert read_properties(files.properties) == {
         'restore_directories': staging_dir,
         'restore_command': '/bin/mv -f %from %to',
         'restore_point_in_time': '2026:01:01 00:00:00.123',
     }
+
+
+@pytest.mark.parametrize('rollback', [False, True], ids=['matching-key', 'standard-rollback'])
+def test_archiving_disabled_clears_stale_replay_settings(entrypoint, files, restore_io, mapping, monkeypatch, rollback):
+    write_config(files, enabled='false')
+    monkeypatch.setenv('POD_NAME', 'target-0')
+    monkeypatch.setenv('RESTORE_MAPPING', json.dumps(mapping))
+    restore_io.find_next.return_value = None
+    restore_io.find_segments.return_value = []
+    entrypoint.main()
+
+    assert 'restore_point_in_time' in read_properties(files.properties)
+    files.marker.write_text(f'{RESTORE_KEY}\n')
+    (files.staging / 'CommitLog-7-100.log').touch()
+    custom_properties = b'# Keep this setting\r\nprecision=MICROSECONDS\r\n'
+    files.properties.write_bytes(files.properties.read_bytes() + custom_properties)
+    restore_io.storage_cls.reset_mock()
+    restore_io.download.reset_mock()
+    if rollback:
+        mapping.pop('pitr')
+        monkeypatch.setenv('RESTORE_MAPPING', json.dumps(mapping))
+        monkeypatch.setattr(sys, 'argv', [ENTRYPOINT, str(files.ini), 'rollback-1'])
+
+    entrypoint.main()
+
+    assert files.properties.read_bytes() == custom_properties
+    assert not files.staging.exists()
+    assert not files.spool.exists()
+    assert files.marker.read_text() == f'{RESTORE_KEY}\n'
+    restore_io.storage_cls.assert_not_called()
+    restore_io.download.assert_not_called()
 
 
 def test_pending_restore_with_missing_cutoff_keeps_staging(entrypoint, files, restore_io, mapping, monkeypatch):
