@@ -25,6 +25,7 @@ from unittest import mock
 from pathlib import Path
 
 from tenacity import RetryError
+from tenacity.wait import wait_none
 from medusa.storage.google_storage import (
     _group_by_parent, _is_in_folder, GoogleStorage,
     DOWNLOAD_STREAM_CONSUMPTION_CHUNK_SIZE, MAX_UP_DOWN_LOAD_RETRIES,
@@ -106,8 +107,10 @@ class GoogleStorageTest(unittest.TestCase):
         storage.gcs_storage.upload = counting_upload
 
         # Run the upload and expect it to raise after max retries
-        with self.assertRaises(RetryError):
-            asyncio.run(storage._upload_object(io.BytesIO(b'data'), 'key', {}))
+        # no real 5s back-off between attempts
+        with mock.patch.object(storage._upload_object.retry, 'wait', wait_none()):
+            with self.assertRaises(RetryError):
+                asyncio.run(storage._upload_object(io.BytesIO(b'data'), 'key', {}))
         self.assertEqual(call_counter['count'], MAX_UP_DOWN_LOAD_RETRIES)
 
     def _make_gcs_storage(self, extra_config=None):

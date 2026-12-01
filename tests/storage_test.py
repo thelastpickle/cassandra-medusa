@@ -46,14 +46,13 @@ class StorageTest(unittest.TestCase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.local_storage_dir = "/tmp/medusa_local_storage"
-        self.medusa_bucket_dir = "/tmp/medusa_test_bucket"
 
     def setUp(self):
-        if os.path.isdir(self.local_storage_dir):
-            shutil.rmtree(self.local_storage_dir)
-        if os.path.isdir(self.medusa_bucket_dir):
-            shutil.rmtree(self.medusa_bucket_dir)
+        # private base dir per test, so tests can run in parallel (pytest -n)
+        self.base_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base_dir, ignore_errors=True)
+        self.local_storage_dir = os.path.join(self.base_dir, "medusa_local_storage")
+        self.medusa_bucket_dir = os.path.join(self.base_dir, "medusa_test_bucket")
 
         os.makedirs(self.local_storage_dir)
         config = configparser.ConfigParser(interpolation=None)
@@ -65,7 +64,7 @@ class StorageTest(unittest.TestCase):
             'fqdn': '127.0.0.1',
             'api_key_or_username': '',
             'api_secret_or_password': '',
-            'base_path': '/tmp',
+            'base_path': self.base_dir,
             'concurrent_transfers': 1,
         }
         config['cassandra'] = {

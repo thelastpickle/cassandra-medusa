@@ -285,7 +285,7 @@ class MetricsEndpointTlsTest(unittest.TestCase):
         for tls in (None,
                     TlsSettings(str(self.files.server_cert), str(self.files.server_key), None),
                     TlsSettings(str(self.files.server_cert), str(self.files.server_key), str(self.files.ca))):
-            with self.subTest(tls=tls):
+            with self.subTest(tls=repr(tls)):
                 self._assert_idle_connection_does_not_block(tls)
 
     def test_reset_and_timed_out_connections_print_no_traceback(self):
@@ -324,7 +324,7 @@ class MetricsEndpointTlsTest(unittest.TestCase):
         for tls in (TlsSettings(missing, str(self.files.server_key), None),
                     TlsSettings(str(self.files.server_cert), str(self.files.client_key), None),
                     TlsSettings(str(self.files.server_cert), str(self.files.server_key), missing)):
-            with self.subTest(tls=tls), self.assertRaises(RuntimeError) as ctx:
+            with self.subTest(tls=repr(tls)), self.assertRaises(RuntimeError) as ctx:
                 MetricsEndpoint(port, '127.0.0.1', build_registry(), tls=tls)
             self.assertIn('TLS', str(ctx.exception))
         # nothing was left listening on the port
