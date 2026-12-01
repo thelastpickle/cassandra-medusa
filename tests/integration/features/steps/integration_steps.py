@@ -80,7 +80,6 @@ from tests.integration import pitr_helpers
 
 TRUNK_VERSION = 'github:apache/trunk'
 
-storage_prefix = "{}-{}".format(datetime.datetime.now().isoformat(), str(uuid.uuid4()))
 os.chdir("..")
 certfile = "{}/resources/local_with_ssl/rootCa.crt".format(os.getcwd())
 usercert = "{}/resources/local_with_ssl/client.pem".format(os.getcwd())
@@ -131,10 +130,7 @@ def cleanup_storage(context, storage_provider):
         if os.path.isdir(os.path.join("/tmp", "medusa_it_bucket")):
             shutil.rmtree(os.path.join("/tmp", "medusa_it_bucket"))
         os.makedirs(os.path.join("/tmp", "medusa_it_bucket"))
-    else:
-        with Storage(config=context.medusa_config.storage) as storage:
-            objects = storage.storage_driver.list_objects(storage._prefix)
-            storage.delete_objects(objects)
+    # remote storages need no cleanup here: every scenario gets its own prefix (see environment.py)
 
 
 def get_client_encryption_opts(keystore_path, trustore_path):
@@ -636,7 +632,7 @@ def get_args(context, client_encryption, cassandra_url, use_mgmt_api='False', gr
         start_cmd = f'resources/dse/start-dse.sh {context.dse_version}'
         stop_cmd = f'resources/dse/stop-dse.sh {context.dse_version}'
 
-    storage_args = {"prefix": storage_prefix}
+    storage_args = {"prefix": context.storage_prefix}
     if hasattr(context, "storage_class"):
         storage_args.update({"storage_class": context.storage_class})
 

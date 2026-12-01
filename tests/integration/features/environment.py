@@ -13,10 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import logging
 import shutil
+import uuid
+
+from medusa.storage import Storage
 
 BEHAVE_DEBUG_ON_ERROR = True
+
+# storage config of the last scenario that used a remote storage, used to delete everything in after_all
+_remote_storage_config = None
 
 
 def setup_debug_on_error(userdata):
@@ -30,6 +37,7 @@ def before_all(context):
     else:
         context.cassandra_version = "2.2.14"
     context.session = None
+    context.storage_prefix_root = "{}-{}".format(datetime.datetime.now().isoformat(), uuid.uuid4())
     if not context.config.log_capture:
         logging.basicConfig(level=logging.DEBUG)
     setup_debug_on_error(context.config.userdata)
@@ -44,11 +52,17 @@ def after_step(context, step):
 
 
 def before_scenario(context, scenario):
+    # a fresh prefix per scenario saves deleting the previous scenario's objects, which is slow on remote storages
+    context.storage_prefix = "{}-{}".format(context.storage_prefix_root, uuid.uuid4().hex[:8])
     if "skip-cassandra-2" in scenario.effective_tags and context.cassandra_version.startswith("2."):
         scenario.skip("Skipping scenario on Cassandra 2.x")
 
 
 def after_scenario(context, scenario):
+    global _remote_storage_config
+    medusa_config = getattr(context, "medusa_config", None)
+    if medusa_config is not None and medusa_config.storage.storage_provider != "local":
+        _remote_storage_config = medusa_config.storage
     if "pitr" in scenario.effective_tags:
         _cleanup_pitr(context)
 
@@ -71,3 +85,15 @@ def _cleanup_pitr(context):
     for path in paths:
         if path is not None:
             shutil.rmtree(path, ignore_errors=True)
+
+
+def after_all(context):
+    """Deletes the objects of all scenarios; they all share the prefix root."""
+    if _remote_storage_config is None:
+        return
+    try:
+        with Storage(config=_remote_storage_config._replace(prefix=context.storage_prefix_root)) as storage:
+            objects = storage.storage_driver.list_objects(context.storage_prefix_root)
+            storage.delete_objects(objects, concurrent_transfers=64)
+    except Exception:
+        logging.exception("Failed to delete the objects of the integration tests from the storage")
