@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
 from collections import defaultdict
 from concurrent import futures
@@ -34,11 +35,15 @@ from medusa import purge
 from medusa.backup_manager import BackupMan
 from medusa.config import load_config
 from medusa.listing import get_backups
+from medusa.pitr_utils import parse_target_timestamp, select_node_base_snapshot
 from medusa.purge import delete_backup
 from medusa.restore_cluster import RestoreJob
 from medusa.service.grpc import medusa_pb2
 from medusa.service.grpc import medusa_pb2_grpc
+from medusa.service.grpc.commitlog_archiver import CommitLogArchiver
+from medusa.service.grpc.metrics import MetricsEndpoint, build_registry, parse_prometheus_port, parse_tls_settings
 from medusa.storage import Storage
+from medusa.utils import evaluate_boolean
 
 TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
 BACKUP_MODE_DIFFERENTIAL = "differential"
@@ -52,6 +57,9 @@ class Server:
         self.config_file_path = config_file_path
         self.medusa_config = self.create_config()
         self.testing = testing
+        self.commitlog_archiver = None
+        self.metrics_endpoint = None
+        self._stop_task = None
         self.grpc_server = aio.server(futures.ThreadPoolExecutor(max_workers=10), options=[
             ('grpc.max_send_message_length', self.medusa_config.grpc.max_send_message_length),
             ('grpc.max_receive_message_length', self.medusa_config.grpc.max_receive_message_length)
@@ -59,15 +67,92 @@ class Server:
         logging.info("GRPC server initialized")
 
     def shutdown(self):
+        self._stop_metrics_endpoint()
+        self._stop_commitlog_archiver()
         logging.info("Shutting down GRPC server")
         handle_backup_removal_all()
         asyncio.get_event_loop().run_until_complete(self.grpc_server.stop(0))
+
+    def _on_sigterm(self):
+        # the loop holds only weak references to tasks, so keep one until stop() has run
+        if self._stop_task is None:
+            self._stop_task = asyncio.ensure_future(self.grpc_server.stop(0))
+
+    def _stop_commitlog_archiver(self):
+        if self.commitlog_archiver is None or not self.commitlog_archiver.is_alive():
+            return
+        logging.info("Stopping commitlog archiver")
+        self.commitlog_archiver.stop()
+        logging.info("Commitlog archiver stopped")
+
+    def _stop_metrics_endpoint(self):
+        if self.metrics_endpoint is None:
+            return
+        self.metrics_endpoint.stop()
+        self.metrics_endpoint = None
+
+    def _start_metrics_endpoint(self, config):
+        # Opt-in: without prometheus_port nothing listens. When it is set, a bind failure is not caught, so the
+        # server does not start without the metrics the operator asked for.
+        port = parse_prometheus_port(config.monitoring)
+        if port is None:
+            return
+        address = getattr(config.monitoring, 'prometheus_address', None) or '0.0.0.0'
+        tls = parse_tls_settings(config.monitoring)
+        self.metrics_endpoint = MetricsEndpoint(port, address, build_registry(self.commitlog_archiver), tls=tls)
 
     async def serve(self):
         config = self.create_config()
         self.configure_console_logging()
 
-        medusa_pb2_grpc.add_MedusaServicer_to_server(MedusaService(config), self.grpc_server)
+        # The archiver is created here rather than in __init__ so that tests which build a Server without
+        # running it do not leak threads. It is created before the gRPC server starts, and the RuntimeError its
+        # constructor raises on a bad spool mount (not on the commitlog device, or a path it cannot stat) is
+        # deliberately not caught: the process must exit before it accepts any call, instead of running without
+        # archiving while Cassandra's archive_command fails.
+        if config.pitr and evaluate_boolean(config.pitr.enabled):
+            self.commitlog_archiver = CommitLogArchiver(config)
+
+        # before the archiver thread starts, so a failed bind leaves nothing running
+        self._start_metrics_endpoint(config)
+
+        if not self.testing:
+            # installed before the port opens: a SIGTERM arriving once the server accepts connections must not hit
+            # the default handler. kubelet stops the pod with SIGTERM: stop serving so the cleanup below runs and
+            # the process exits 0
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, self._on_sigterm)
+
+        try:
+            if self.commitlog_archiver is not None:
+                self.commitlog_archiver.start()
+                logging.info(
+                    f"Started commitlog archiver with spool directory {config.pitr.commitlog_spool_dir} "
+                    f"and interval {config.pitr.commitlog_archive_interval_seconds}s"
+                )
+
+            await self._start_grpc_server(config)
+        except BaseException:
+            # a gRPC startup failure (port in use, bad TLS files) must not leave the archiver or endpoint running
+            self._stop_metrics_endpoint()
+            self._stop_commitlog_archiver()
+            raise
+
+        if not self.testing:
+            try:
+                await self.grpc_server.wait_for_termination()
+            except asyncio.exceptions.CancelledError:
+                logging.info("Swallowing asyncio.exceptions.CancelledError. This should get fixed at some point")
+            finally:
+                # shutdown() is not called on this path, so stop the archiver and the metrics endpoint here
+                self._stop_metrics_endpoint()
+                self._stop_commitlog_archiver()
+            handle_backup_removal_all()
+
+    async def _start_grpc_server(self, config):
+        medusa_pb2_grpc.add_MedusaServicer_to_server(
+            MedusaService(config, commitlog_archiver=self.commitlog_archiver),
+            self.grpc_server
+        )
         health_pb2_grpc.add_HealthServicer_to_server(grpc_health.v1.health.HealthServicer(), self.grpc_server)
 
         grpc_port = int(self.medusa_config.grpc.port)
@@ -89,13 +174,6 @@ class Server:
             self.grpc_server.add_insecure_port(f"[::]:{grpc_port}")
 
         await self.grpc_server.start()
-
-        if not self.testing:
-            try:
-                await self.grpc_server.wait_for_termination()
-            except asyncio.exceptions.CancelledError:
-                logging.info("Swallowing asyncio.exceptions.CancelledError. This should get fixed at some point")
-            handle_backup_removal_all()
 
     def create_config(self):
         config_file = Path(self.config_file_path)
@@ -126,10 +204,11 @@ class Server:
 
 class MedusaService(medusa_pb2_grpc.MedusaServicer):
 
-    def __init__(self, config):
+    def __init__(self, config, commitlog_archiver=None):
         logging.info("Init service")
         self.config = config
         self.storage_config = config.storage
+        self.commitlog_archiver = commitlog_archiver
 
     async def AsyncBackup(self, request, context):
         # TODO pass the staggered arg
@@ -345,6 +424,96 @@ class MedusaService(medusa_pb2_grpc.MedusaServicer):
             context.set_code(grpc.StatusCode.INTERNAL)
             logging.exception("Failed restore prep {} for backup {}".format(request.restoreKey, request.backupName))
         return response
+
+    def GetCommitLogArchiveStatus(self, request, context):
+        response = medusa_pb2.GetCommitLogArchiveStatusResponse()
+        try:
+            if self.commitlog_archiver is None:
+                # PITR is disabled. UNKNOWN rather than the proto default (IN_PROGRESS), which would mislead.
+                response.running = False
+                response.pendingCount = 0
+                response.status = medusa_pb2.StatusType.UNKNOWN
+                return response
+
+            archiver_status = self.commitlog_archiver.status()
+            response.running = archiver_status['running']
+            response.lastUploadTime = archiver_status['last_upload_time']
+            response.pendingCount = archiver_status['pending_count']
+            response.intervalSeconds = archiver_status['interval_seconds']
+            response.status = archiver_status['status']
+            response.lastError = archiver_status['last_error']
+        except Exception as e:
+            context.set_details("Failed to get commitlog archive status: {}".format(e))
+            context.set_code(grpc.StatusCode.INTERNAL)
+            logging.exception("Failed to get commitlog archive status: {}".format(e))
+        return response
+
+    def PreparePitrRestore(self, request, context):
+        logging.info("Preparing PITR restore to {} (datacenter: {})".format(
+            request.targetTimestamp, request.datacenter or "<all>"))
+        response = medusa_pb2.PreparePitrRestoreResponse()
+        response.status = medusa_pb2.StatusType.FAILED
+        try:
+            try:
+                target_timestamp_s = parse_target_timestamp(request.targetTimestamp)
+            except ValueError as e:
+                logging.error("Invalid PITR target timestamp '{}': {}".format(request.targetTimestamp, e))
+                return response
+
+            with Storage(config=self.storage_config) as connected_storage:
+                fqdns = _pitr_node_fqdns(connected_storage, request.datacenter)
+                if not fqdns:
+                    logging.error("No complete cluster backup found for PITR restore (datacenter: {})".format(
+                        request.datacenter or "<all>"))
+                    return response
+
+                node_base_backups = {}
+                for fqdn in fqdns:
+                    try:
+                        node_base_backups[fqdn] = select_node_base_snapshot(
+                            connected_storage, fqdn, target_timestamp_s).name
+                    except ValueError as e:
+                        # fail fast, before the operator restarts or wipes any pod
+                        logging.error("Cannot restore {} to {}: {}".format(fqdn, target_timestamp_s, e))
+                        return response
+
+            response.nodeBaseBackups.update(node_base_backups)
+            response.targetTimestamp = request.targetTimestamp
+            response.status = medusa_pb2.StatusType.SUCCESS
+        except Exception as e:
+            response.status = medusa_pb2.StatusType.FAILED
+            context.set_details("Failed to prepare PITR restore: {}".format(e))
+            context.set_code(grpc.StatusCode.INTERNAL)
+            logging.exception("Failed to prepare PITR restore to {}".format(request.targetTimestamp))
+        return response
+
+
+def _cluster_backup_started(cluster_backup):
+    # Unlike ClusterBackup.started, this needs no storage access (ClusterBackup.started loads the tokenmap), so sorting
+    # all the cluster backups with it is cheap. The started timestamps come from the backup index.
+    return min(node_backup.started or 0 for node_backup in cluster_backup.node_backups.values())
+
+
+def _pitr_node_fqdns(storage, datacenter):
+    """
+    FQDNs of the nodes to restore: the node_backups keys of the newest complete cluster backup, limited to the nodes of
+    the datacenter if one is given (according to the tokenmap of the cluster backup). Returns an empty list if there is
+    no such backup.
+
+    The cluster backups are checked newest first, and only until the first usable one: is_complete() loads a tokenmap,
+    so it is not called for the older backups.
+    """
+    for cluster_backup in sorted(storage.list_cluster_backups(), key=_cluster_backup_started, reverse=True):
+        if not cluster_backup.is_complete():
+            continue
+        if datacenter:
+            tokenmap = cluster_backup.tokenmap  # cached by is_complete()
+            fqdns = [fqdn for fqdn in cluster_backup.node_backups if tokenmap.get(fqdn, {}).get('dc') == datacenter]
+        else:
+            fqdns = list(cluster_backup.node_backups)
+        if fqdns:
+            return sorted(fqdns)
+    return []
 
 
 def set_overall_status(get_backups_response):
