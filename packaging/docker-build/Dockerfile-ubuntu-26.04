@@ -29,13 +29,13 @@ RUN echo "Acquire::http::Pipeline-Depth 0;" >> /etc/apt/apt.conf
 # resolute (26.04) ships python 3.14 and dh-virtualenv natively in universe
 # no deadsnakes PPA and no manual dh-virtualenv download needed
 RUN apt-get update && \
-    apt-get install -y software-properties-common && \
+    apt-get install -y --no-install-recommends software-properties-common && \
     add-apt-repository -y universe && \
     apt-get update
 ENV MEDUSA_PYTHON=/usr/bin/python3.14
 
 # install dependencies
-RUN apt-get install -y \
+RUN apt-get install -y --no-install-recommends \
         libffi-dev \
         libssl-dev \
         debhelper \

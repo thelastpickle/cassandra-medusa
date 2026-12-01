@@ -147,7 +147,8 @@ class CommitLogArchiverTest(unittest.TestCase):
             return real_stat(path, *args, **kwargs)
 
         config = self._make_config()
-        with patch(MODULE + '.os.stat', side_effect=fake_stat):
+        # python 3.14 mkdir(exist_ok=True) swallows the stat error in its is_dir() check, so stub mkdir
+        with patch(MODULE + '.os.stat', side_effect=fake_stat), patch.object(Path, 'mkdir'):
             with self.assertRaises(RuntimeError) as ctx:
                 CommitLogArchiver(config)
         self.assertIsInstance(ctx.exception.__cause__, FileNotFoundError)
