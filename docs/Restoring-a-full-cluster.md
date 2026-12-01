@@ -1,3 +1,4 @@
+For point-in-time (PITR) restores, see [Point-in-Time Recovery](Point-in-Time-Recovery.md).
 
 ```
 $ medusa restore-cluster --help
