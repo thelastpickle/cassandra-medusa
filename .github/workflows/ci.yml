@@ -90,7 +90,6 @@ jobs:
       
   integration-tests:
     continue-on-error: ${{ matrix.experimental }}
-    needs: build
     strategy:
         fail-fast: false
         matrix:
