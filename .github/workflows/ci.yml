@@ -53,6 +53,100 @@ jobs:
     - uses: codecov/codecov-action@v1
       name: Report code coverage  
 
+  regression-pitr-disabled:
+    # PITR-13: with no [pitr] section configured (pitr.enabled defaults to false), Medusa must behave exactly as it did
+    # before PITR existed. Runs the non-PITR unit tests and the non-PITR local integration scenarios.
+    # Runs in parallel with the other jobs and must pass before merge.
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v3
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v1
+      with:
+        python-version: '3.11'
+    - name: Setup Java Action
+      uses: actions/setup-java@v1
+      with:
+        java-version: '11.0.25'
+        architecture: x64
+    - name: Setup Poetry
+      uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263 # v1.4.2
+      with:
+        version: 2.3.3
+    - name: Install dependencies
+      env:
+        POETRY_INSTALLER_ONLY_BINARY: ':all:'
+      run: |
+        poetry install
+        poetry run pip install --only-binary :all: --no-binary ccm \
+          "git+https://github.com/riptano/ccm.git@18b4dcffdced4b3183dd99a22c78e4b4d567c697"
+
+    - name: Check that no [pitr] section is in the config used by non-PITR tests
+      run: |
+        # medusa-pitr.ini and the PITR test modules are the only places allowed to configure [pitr]
+        offenders=$(grep -rl '\[pitr\]' tests/resources/config tests/integration/features | grep -v 'medusa-pitr.ini' || true)
+        if [ -n "$offenders" ]; then
+          echo "Unexpected [pitr] section in:"
+          echo "$offenders"
+          exit 1
+        fi
+
+    - name: Run unit tests without PITR configured
+      run: |
+        set -o pipefail
+        mkdir -p regression-pitr-disabled
+        poetry run pytest tests/ -v --ignore=tests/integration \
+          --ignore=tests/pitr_integration_test.py \
+          --ignore=tests/pitr_utils_test.py \
+          --ignore=tests/service/grpc/pitr_proto_test.py \
+          --ignore=tests/service/grpc/pitr_restore_test.py \
+          --ignore=tests/service/grpc/commitlog_archiver_test.py \
+          2>&1 | tee regression-pitr-disabled/unit_regression.txt
+
+    - name: Run non-PITR integration scenarios without PITR configured
+      run: |
+        set -o pipefail
+        # same fake cluster setup as the integration-tests job
+        mkdir ~/.aws
+        poetry run ccm create test_cluster -v binary:4.1.9 -n 1 --vnodes
+        poetry run ccm node1 updateconf 'storage_port: 7011'
+        poetry run ccm node1 updateconf 'concurrent_reads: 4'
+        poetry run ccm node1 updateconf 'concurrent_writes: 4'
+        poetry run ccm node1 updateconf 'concurrent_counter_writes: 4'
+        poetry run ccm node1 updateconf 'storage_port: 7000'
+        sed -i 's/#MAX_HEAP_SIZE="4G"/MAX_HEAP_SIZE="256m"/' ~/.ccm/test_cluster/node1/conf/cassandra-env.sh
+        sed -i 's/#HEAP_NEWSIZE="800M"/HEAP_NEWSIZE="200M"/' ~/.ccm/test_cluster/node1/conf/cassandra-env.sh
+        sed -i 's/-XX:ThreadPriorityPolicy=42//' ~/.ccm/test_cluster/node1/conf/jvm.options || true
+        sed -i 's/-XX:ThreadPriorityPolicy=42//' ~/.ccm/test_cluster/node1/conf/jvm8-server.options || true
+        sed -i 's/-XX:+UseConcMarkSweepGC/#-XX:+UseConcMarkSweepGC/' ~/.ccm/test_cluster/node1/conf/jvm11-server.options || true
+        sed -i 's/#-XX:+UseG1GC/-XX:+UseG1GC/' ~/.ccm/test_cluster/node1/conf/jvm11-server.options || true
+        poetry run ccm start -v
+        poetry run ccm stop
+        # cassandra 4.0/4.1 java-driver fix, see the integration-tests job
+        poetry run ccm create driver-fix-cluster -v 4.1.9 -n 1
+        (
+          cd ~/.ccm/repository/4.1.9/lib
+          rm cassandra-driver-core-3.11.0-shaded.jar
+          wget --max-redirect=0 https://repo1.maven.org/maven2/com/datastax/cassandra/cassandra-driver-core/3.11.5/cassandra-driver-core-3.11.5-shaded.jar
+        )
+        ./run_integration_tests.sh -v --exclude-pitr --no-coverage --cassandra-version=4.1.9 \
+          2>&1 | tee regression-pitr-disabled/integration_regression.txt
+
+    - name: Record the regression results
+      if: ${{ always() }}
+      run: |
+        mkdir -p regression-pitr-disabled
+        {
+          echo "### regression-pitr-disabled"
+          echo "Unit tests: $(tail -n 1 regression-pitr-disabled/unit_regression.txt 2>/dev/null || echo 'not run')"
+          echo "Integration scenarios: $([ -f regression-pitr-disabled/integration_regression.txt ] && grep -E '^[0-9]+ scenarios? (passed|failed)' regression-pitr-disabled/integration_regression.txt | tr '\n' ' ' || echo 'not run')"
+        } >> $GITHUB_STEP_SUMMARY
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: regression-pitr-disabled
+        path: regression-pitr-disabled/
+
   debian-build:
     # Build debian packages
     strategy:
