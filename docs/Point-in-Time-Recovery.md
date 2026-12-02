@@ -42,6 +42,10 @@ do not support it, and `[pitr] enabled` cannot be set from a command line option
 PITR is disabled by default. With `pitr.enabled = false` the existing backup, restore and purge commands behave as
 before. The `[pitr]` settings and their defaults are documented in [`medusa-example.ini`](../medusa-example.ini).
 
+PITR restore is inherently not efficient. High-write workloads result in too many commit log files, which are then
+clunky to download, load and replay. The higher the write rate, and the longer the time since a proper backup, the worse
+PITR performs.
+
 The full design is in the [PITR design document](superpowers/specs/pitr-design-doc.md).
 
 ## How it works
@@ -333,7 +337,20 @@ Set the purge window (backup age or count) to the oldest recovery point you need
 
 ## Monitoring
 
-Use the `GetCommitLogArchiveStatus` RPC on each pod. It returns:
+Use the `GetCommitLogArchiveStatus` RPC on each pod. The k8ssandra-operator does not call it and no custom resource
+status carries its fields, so call it yourself. The gRPC server does not register the reflection service, so
+`grpcurl` needs the proto file:
+
+```bash
+grpcurl -plaintext -import-path medusa/service/grpc -proto medusa.proto \
+  <pod-ip>:50051 Medusa/GetCommitLogArchiveStatus
+```
+
+Use the port from `[grpc] port` if you changed it. When `[grpc] tls_cert` is set, the server requires a client
+certificate. Replace `-plaintext` with `-cacert <ca.crt> -cert <client.crt> -key <client.key>`. Instead of the RPC, you
+can base the checks on the Prometheus metrics below, which expose the same values.
+
+The RPC returns:
 
 | Field | Meaning |
 | --- | --- |
@@ -417,6 +434,11 @@ Before relying on PITR in production, check that:
 - Replay does not resurrect expired TTL data (see [Open questions](#open-questions)).
 - Archived commitlogs are not removed by `delete_backup`, for decommissioned nodes, or after PITR is disabled (see
   [Purging commitlogs](#purging-commitlogs)).
+- After a PITR restore, `restore_point_in_time` stays in `commitlog_archiving.properties` for the life of the pod. Only
+  the next run of the initContainer rewrites it. If Cassandra restarts in place (for example through the management API
+  lifecycle stop and start), it replays the live commitlog with the old cutoff. It then drops every unflushed write that
+  is newer than the target. To restart a node after a PITR restore, delete its pod. Never restart it in place. See
+  [#1080](https://github.com/thelastpickle/cassandra-medusa/issues/1080).
 
 ## Open questions
 
@@ -436,11 +458,31 @@ fails to start with a `NullPointerException`. Medusa always writes it.
 ## Runbook: PITR Replay Failure
 
 Use this runbook when Cassandra fails to start after commitlog replay: the pod readiness probe fails, or the Cassandra
-logs show replay errors.
+logs show replay errors. Also use it when the restore finished but a Cassandra container crashed or restarted during
+replay (see the check below).
 
-A single Cassandra crash during replay is not one of these cases. The segments already moved into the commitlog
-directory stay there until the replay has been applied and flushed, and the restarted container replays them on its
-own. Intervene only when Cassandra fails repeatedly or its logs name a replay error.
+### Check after every PITR restore
+
+Before you accept a PITR restore as correct, check that the `cassandra` container did not restart during replay.
+
+Under cass-operator, a Cassandra container that terminates does not restart in place. The operator deletes the pod
+and creates it again. The new pod runs the initContainer again. `.last-restore` already holds the `RESTORE_KEY`, so the
+initContainer sees no pending restore. It writes archiving-only `commitlog_archiving.properties` without
+`restore_point_in_time`. Cassandra then replays the segments that `restore_command` already moved into the commitlog
+directory with no cutoff. The node becomes Ready and the job finishes, but the data can be newer than the target.
+Nothing in the job status shows this.
+
+For example, an OOM kill halfway through replay recreates the pod. The cluster then becomes Ready with writes up to the
+snapshot time of the next backup plus `commitlog_restore_grace_period_seconds`.
+
+For every node, check whether one of these happened before the restore job finished:
+
+- The `cassandra` container restarted or terminated (see the pod `restartCount` and the pod events).
+- The cass-operator logs contain `Pod got stuck after Cassandra container terminated`.
+
+If yes, treat the restore as wrong. Create a new `MedusaRestoreJob` with the same `spec.targetTimestamp`. The new job
+gets a new restore key, so the initContainer clears staging, downloads the segments again and writes
+`restore_point_in_time`.
 
 Both paths below are done by creating a **new `MedusaRestoreJob`**. Each job gets its own restore key from the
 k8ssandra-operator, and the initContainer ignores a restore whose key it already completed, so editing or re-applying
@@ -464,9 +506,10 @@ Use it when segments are corrupted, missing, or unrecoverable.
 
 Use it when the target fell in a gap where archiving was not yet active, or segments were not yet uploaded.
 
-1. Inspect `GetCommitLogArchiveStatus` on each pod and compare `lastUploadTime` against the original
-   `target_timestamp` to identify nodes with no segments in that window. You can also list
-   `<prefix>/<fqdn>/commitlogs/` in object storage and check the modification times of the segments.
+1. On each node, list `<prefix>/<fqdn>/commitlogs/` in object storage. Find the segments modified between the start of
+   the base backup of that node and the original `target_timestamp`. A node with no such segment has no archiving
+   coverage at the target. Do not use `lastUploadTime` for this check: it is held in memory and every restore resets
+   it, so after a restore it is `0` or a time after the target on every node.
 2. Choose an earlier target time that falls within the verified archiving coverage window.
 3. Create a new `MedusaRestoreJob` with that `spec.targetTimestamp`. The operator calls `PreparePitrRestore` again, gets
    the updated per-node base backup names, builds a new `RESTORE_MAPPING` and a new restore key, and restarts the pods.
@@ -478,5 +521,6 @@ Use it when the target fell in a gap where archiving was not yet active, or segm
 | --- | --- |
 | Cassandra logs show a missing or unreadable segment file, or a `CommitLogReplayer` exception | (a) Rollback: the segment cannot be recovered by retrying |
 | Cassandra logs show a `restore_point_in_time` parsing error | (b) Retry: make sure `restore_point_in_time` in `commitlog_archiving.properties` matches `yyyy:MM:dd HH:mm:ss.SSS` in UTC (for example `2024:07:15 12:30:00.500`) |
-| `GetCommitLogArchiveStatus` shows `lastUploadTime` after `target_timestamp` on all nodes | (b) Retry with an earlier timestamp |
+| A node has no archived segment modified between its base backup start and `target_timestamp` | (b) Retry with an earlier timestamp |
+| The `cassandra` container restarted or terminated during replay, or cass-operator logged `Pod got stuck after Cassandra container terminated` | Create a new `MedusaRestoreJob` with the same `spec.targetTimestamp` |
 | Segment gap confirmed (archiver was not running at snapshot time) | (a) Rollback, then enable the archiver before the next snapshot |
