@@ -4,7 +4,7 @@
 - [Prerequisites](#prerequisites)
 - [Cassandra `archive_command` setup](#cassandra-archive_command-setup)
 - [Operator contract: `RESTORE_MAPPING` and the `pitr` block](#operator-contract-restore_mapping-and-the-pitr-block)
-- [`snapshot_time` as a PITR-capable flag](#snapshot_time-as-a-pitr-capable-flag)
+- [How a backup is marked as PITR-capable](#how-a-backup-is-marked-as-pitr-capable)
 - [Point-in-time semantics](#point-in-time-semantics)
 - [`target_timestamp` format](#target_timestamp-format)
 - [Object storage layout](#object-storage-layout)
@@ -79,10 +79,11 @@ understand the contract.
   restore. The RPC returns `nodeBaseBackups`, a map of `{fqdn: backup_name}` with the base backup of every node, and
   `targetTimestamp`, the request value unchanged. It fails if any node has no eligible base backup. It does not start
   any restore and is safe to retry.
-- `GetHostMap` is an operator-side Go function in the k8ssandra-operator. It is not a Medusa gRPC RPC. It computes
-  `in_place` and `host_map` from the Kubernetes StatefulSet topology and the backup node list.
-- The operator assembles the final `RESTORE_MAPPING` JSON by combining the `host_map` from `GetHostMap` with the `pitr`
-  block built from the `PreparePitrRestore` response. `pitr.target_timestamp` is the original job timestamp string.
+- The operator, works out which backed-up node each pod restores from. It derives this from the
+  Kubernetes topology and the nodes found in the backup, and it records the result as `in_place` and `host_map` in the
+  mapping.
+- The operator builds the final `RESTORE_MAPPING` JSON by adding a `pitr` block, filled from the `PreparePitrRestore`
+  response, to that node mapping. `pitr.target_timestamp` is the original job timestamp string.
 - The same `RESTORE_MAPPING` JSON is set on every pod's `medusa-restore` initContainer.
 - Each pod reads its own entry using its `fqdn`. `pitr.node_backups[fqdn]` selects the correct base backup for the
   node.
@@ -112,15 +113,19 @@ A mapping with a `pitr` block works whether or not `pitr.enabled` is set. With `
 section), the initContainer writes only the replay settings and no `archive_command`. This includes out-of-place
 restores, where the target replays the segments of the mapped source node.
 
-## `snapshot_time` as a PITR-capable flag
+## How a backup is marked as PITR-capable
 
-`node_backup.snapshot_time is not None` is the storage-readable signal that a backup is PITR-capable. The operator
-can read it from object storage metadata to gate PITR restores, without access to the control-plane PITR
-configuration (`k8ssandraCluster.spec.medusa.pitr.enabled`), which is not available to data-plane DCs and out-of-place
-disaster restores.
+When PITR is enabled, Medusa records the time at which each backup's snapshot was taken (the snapshot time) in the
+backup's metadata in object storage. A backup that has a snapshot time can be used as the starting point of a PITR
+restore.
 
-Backups taken while `pitr.enabled = false` carry no `snapshot_time` and cannot be PITR bases. There is no fallback to
-the backup start time.
+This lets the operator tell, just by looking at the backup in object storage, whether a backup can be used for PITR. It
+does not need the PITR settings of the cluster, which are not available in other datacenters or when restoring a
+backup into a different cluster for disaster recovery.
+
+Backups taken while `pitr.enabled = false` have no snapshot time and cannot be used as a PITR starting point. Medusa
+does not guess a snapshot time from the time the backup started, because that could pick a backup that already holds
+writes made after your target time.
 
 ## Point-in-time semantics
 
@@ -197,10 +202,11 @@ Alert on:
 
 ## Capacity sizing
 
-Commitlog segments are typically 32 to 256 MB. At a 1 GB/s aggregate write rate across all nodes, approximately 86 TB
-of raw commitlog data accumulates in object storage per day. Size object storage accordingly and set a purge window
-that matches the recovery points you need to keep. See section 6.1 of the
-[design document](superpowers/specs/pitr-design-doc.md).
+Commitlog segments are typically 32 to 256 MB, and every segment Cassandra finalizes is uploaded to object storage.
+The storage used grows with the write rate of your cluster. As an illustration, a cluster writing 1 GB/s in total
+across all nodes accumulates about 86 TB of raw commitlog data per day (1 GB/s x 86,400 s). Estimate this from your own
+write rate, size object storage accordingly and set a purge window that matches the recovery points you need to keep.
+See section 6.1 of the [design document](superpowers/specs/pitr-design-doc.md).
 
 ## Go client regeneration
 
@@ -216,31 +222,20 @@ plugin) to be able to call them. See section 4.10 of the [design document](super
 3. Test a PITR restore on a non-production cluster.
 4. Enable PITR in production with a purge window large enough to retain all desired recovery points.
 
-### Go/no-go checklist for enabling PITR in production
-
-- [ ] Merged with `pitr.enabled = false` default. No behaviour change seen.
-- [ ] Enabled in non-production. Archiver uploads confirmed with `GetCommitLogArchiveStatus`.
-- [ ] PITR restore tested on a non-production cluster.
-- [ ] Open questions 2 and 3 resolved ([PITR-15](https://github.com/thelastpickle/cassandra-medusa/issues/1034)).
-- [ ] Purge window large enough to keep all wanted recovery points.
-- [ ] Operator side (`k8ssandra-operator`) work done. Tracked in the separate operator design doc. Out of scope here.
-
 ## Open questions
 
 1. **Commitlog segments and TTL data:** replaying a commitlog does not resurrect cells whose TTL has expired.
    Cassandra evaluates liveness against the current clock at query time, so a cell that was live at the target
    timestamp may have expired and appear dead in the restored cluster. This is a known limitation and remains open.
-2. **Time resolution for restores:** which resolution does Cassandra support for `restore_point_in_time`?
-   Resolved by [PITR-15](https://github.com/thelastpickle/cassandra-medusa/issues/1034): Cassandra compares in
-   microseconds and the cutoff is inclusive (a write exactly at the restore point is kept). The `.SSS` form
-   (`yyyy:MM:dd HH:mm:ss.SSS`) is accepted by Apache Cassandra, DSE 6.8.44+ and HCD 2.0+, so Medusa writes
-   millisecond precision.
-3. **Are timestamps stored in UTC in commit logs?** Resolved by
-   [PITR-15](https://github.com/thelastpickle/cassandra-medusa/issues/1034): `restore_point_in_time` is always parsed
-   as GMT/UTC, regardless of the JVM timezone.
+2. **Time resolution for restores:** Cassandra compares the restore point with write timestamps in microseconds, and
+   the cutoff is inclusive: a write made exactly at the restore point is kept and a write one microsecond later is
+   dropped. The `yyyy:MM:dd HH:mm:ss.SSS` form is accepted by Apache Cassandra, DSE 6.8.44+ and HCD 2.0+, so Medusa
+   writes the restore point with millisecond precision. This is resolved.
+3. **Are timestamps stored in UTC in commit logs?** Cassandra always reads `restore_point_in_time` as GMT/UTC and
+   ignores the timezone of the JVM, so no timezone conversion is needed. This is resolved.
 
-PITR-15 also found that `restore_command` is required whenever `restore_directories` is set (Cassandra otherwise fails
-to start with a `NullPointerException`). Medusa always writes it.
+Testing also showed that `restore_command` is required whenever `restore_directories` is set. Without it Cassandra
+fails to start with a `NullPointerException`. Medusa always writes it.
 
 ## Runbook: PITR Replay Failure
 
@@ -274,7 +269,7 @@ Use it when the target fell in a gap where archiving was not yet active, or segm
    `target_timestamp` to identify nodes with no segments in that window.
 2. Choose an earlier `target_timestamp` that falls within the verified archiving coverage window.
 3. Call `PreparePitrRestore` with the adjusted timestamp. The RPC returns updated per-node base backup names.
-4. Assemble a new `RESTORE_MAPPING` JSON (from `GetHostMap` and the new `PreparePitrRestore` response) and update the
+4. Build a new `RESTORE_MAPPING` JSON (the node mapping plus the new `PreparePitrRestore` response) and update the
    `CassandraDatacenter` spec accordingly, with a new `RESTORE_KEY`.
 5. The rolling restart proceeds as normal. The restore entrypoint is idempotent and downloads the segments again into
    the staging directory.
