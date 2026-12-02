@@ -33,7 +33,7 @@ In order to restore a backup on a single node, run the following command:
 $ sudo medusa restore-node --backup-name=<name of the backup>
 ```
 
-The restore happens in-place by default. Use `--remote` to restore on another node (combine it with `--fqdn` to pick the source node's backup).
+The restore happens in-place by default. Use `--remote` to restore onto a node other than the one the backup was taken on; it is independent of `--fqdn`.
 
 Medusa will need to run with `sudo` as it will:
 
