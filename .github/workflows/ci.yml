@@ -96,6 +96,7 @@ jobs:
           --ignore=tests/pitr_utils_test.py \
           --ignore=tests/service/grpc/pitr_proto_test.py \
           --ignore=tests/service/grpc/pitr_restore_test.py \
+          --ignore=tests/service/grpc/commitlog_archiver_test.py \
           2>&1 | tee regression-pitr-disabled/unit_regression.txt
 
     - name: Run non-PITR integration scenarios without PITR configured
@@ -134,7 +135,7 @@ jobs:
         {
           echo "### regression-pitr-disabled"
           echo "Unit tests: $(tail -n 1 regression-pitr-disabled/unit_regression.txt 2>/dev/null || echo 'not run')"
-          echo "Integration scenarios: $(grep -E '^[0-9]+ scenarios? (passed|failed)' regression-pitr-disabled/integration_regression.txt 2>/dev/null | tr '\n' ' ' || echo 'not run')"
+          echo "Integration scenarios: $([ -f regression-pitr-disabled/integration_regression.txt ] && grep -E '^[0-9]+ scenarios? (passed|failed)' regression-pitr-disabled/integration_regression.txt | tr '\n' ' ' || echo 'not run')"
         } >> $GITHUB_STEP_SUMMARY
     - uses: actions/upload-artifact@v4
       if: ${{ always() }}
