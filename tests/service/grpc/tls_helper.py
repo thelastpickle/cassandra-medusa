@@ -50,7 +50,10 @@ def _issue(common_name, issuer_name, issuer_key, usage, san=None):
                .not_valid_before(now - datetime.timedelta(minutes=5))
                .not_valid_after(now + datetime.timedelta(days=1))
                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-               .add_extension(x509.ExtendedKeyUsage([usage]), critical=False))
+               .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
+               # python 3.13 verifies with X509_STRICT, which requires the authority key identifier
+               .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),
+                              critical=False))
     if san is not None:
         builder = builder.add_extension(x509.SubjectAlternativeName(san), critical=False)
     return key, builder.sign(issuer_key, hashes.SHA256())
