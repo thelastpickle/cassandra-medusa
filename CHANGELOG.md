@@ -1,5 +1,41 @@
 ## Change Log
 
+### 0.32.0 (2026-12-02) 16:00 +00:00
+
+Regular changes:
+- Add Python 3.13 and 3.14 support (3.15 is not available on the GHA workers yet) (#1018) (@rzvoncek)
+- Faster integration tests (#1090) (@rzvoncek)
+- Add --remote and --fqdn placement to single-node restore docs (#1071) (@Fusilladin)
+- Bound memory of backup listing and purge: read one manifest at a time (#1045) (@smatvienko-tb)
+- Tolerate missing StorageClass in S3 ListObjects responses (#1019) (@andi9310)
+- Remove hints before restoring data (#1074) (@ShreyashD333)
+- Run Medusa under tini so the container stops on SIGTERM (#1076) (@rzvoncek)
+
+Point In Time Restore feature: 
+- PITR guide document (#1091) (@ShreyashD333)
+- Regression check when pitr is disabled (#1088) (@ShreyashD333)
+- allow pitr replay with archiving disabled, including out-of-place targets with pitr unset (#1087) (@artsiom-bukhautsou)
+- PITR: fix sidecar crashloop when the commitlog directory does not exist yet (#1084) (@rzvoncek)
+- PITR: use mv instead of cp for restore_command (#1081) (@rzvoncek)
+- E2E integration test for PITR feature (#1072) (@ShreyashD333)
+- implement PITR-10 restore entrypoint (#1069) (@artsiom-bukhautsou)
+- PITR-16: Prometheus metrics for the commitlog archiver (with optional TLS) (#1058) (@burmanm)
+- Implement PreparePITRRestore RPC (#1065) (@ShreyashD333)
+- Add commitlogs to purge logic (#1054) (@rzvoncek)
+- PITR-07: Implement pure PITR restore logic (#1059) (@gmanojDS)
+- PITR-09: Restore each node from its assigned base backup (#1057) (@artsiom-bukhautsou)
+- PITR-04/06: CommitLogArchiver thread and GetCommitLogArchiveStatus RPC (#1056) (@burmanm)
+- PITR-05: Add PITR RPCs to medusa.proto and regenerate stubs (#1052) (@gmanojDS)
+- Add snapshot_time during backup and expose on node backup / cluster backup (#1050) (@ShreyashD333)
+- Add PITR configuration section with safe defaults (#1051) (@artsiom-bukhautsou)
+- Create design doc for point in time recovery (#1002) (@adejanovski)
+
+Version bumps: 
+- Bump pyasn1 and dnspython (CVE fixes) (#1068) (@gmanojDS)
+- Bump dnspython from 2.9.0 to 2.9.2 (#1064) (@dependabot)
+- Bump pyasn1 from 0.6.4 to 0.6.5 (#1053) (@dependabot)
+- Bump setuptools from 83.0.0 to 84.1.0 (#1042) (@dependabot)
+
 ### 0.31.1 (2026-10-30) 16:00 +00:00
 
 - Version bumps to fix CVEs (#1041) (@rzvoncek)
