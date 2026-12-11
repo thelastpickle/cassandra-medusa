@@ -46,7 +46,8 @@ PITR restore is inherently not efficient. High-write workloads result in too man
 clunky to download, load and replay. The higher the write rate, and the longer the time since a proper backup, the worse
 PITR performs.
 
-The full design is in the [PITR design document](superpowers/specs/pitr-design-doc.md).
+The design and the reasons behind its decisions are in the
+[PITR design document](superpowers/specs/pitr-design-doc.md).
 
 ## How it works
 
@@ -369,23 +370,52 @@ Alert on:
 
 If `[monitoring] prometheus_port` is set, the gRPC server also serves Prometheus metrics at `/metrics`. This is off by
 default; it can be served over HTTPS and with client certificate authentication (see
-[`medusa-example.ini`](../medusa-example.ini)). When PITR is enabled it exposes, among others:
+[`medusa-example.ini`](../medusa-example.ini)). When PITR is enabled it exposes the following archiver metrics, next
+to the process metrics of `prometheus_client`:
 
 | Metric | Meaning |
 | --- | --- |
 | `medusa_commitlog_archiver_running` | `1` if the archiver thread is alive |
+| `medusa_commitlog_archiver_interval_seconds` | Seconds the archiver waits between two ticks |
 | `medusa_commitlog_archiver_pending_segments` | Segments waiting in the spool |
 | `medusa_commitlog_archiver_oldest_pending_segment_age_seconds` | Age of the oldest segment waiting in the spool |
 | `medusa_commitlog_archiver_last_progress_timestamp_seconds` | Last time the archiver started a tick or archived a segment |
 | `medusa_commitlog_archiver_last_success_timestamp_seconds` | End of the last tick that archived everything it listed |
+| `medusa_commitlog_archiver_last_upload_timestamp_seconds` | End of the last tick that uploaded at least one segment |
 | `medusa_commitlog_archiver_ticks_total{result="success\|error"}` | Archiver ticks by outcome |
 | `medusa_commitlog_archiver_segments_uploaded_total` | Segments uploaded |
+| `medusa_commitlog_archiver_segments_skipped_total` | Segments skipped because storage already had them |
 | `medusa_commitlog_archiver_uploaded_bytes_total` | Bytes uploaded |
 
-The full metric list and suggested alert rules are in section 4.12 of the
-[design document](superpowers/specs/pitr-design-doc.md). Useful alerts are a stalled archiver (no progress for more
-than twice the interval), `running == 0`, an oldest pending segment older than your recovery point objective, and any
-increase of `ticks_total{result="error"}`.
+A timestamp metric that was never set is not exported, so `time() - x` alerts cannot fire on a fresh start.
+
+Useful alerts are a stalled archiver (no progress for more than twice the interval), `running == 0`, an oldest pending
+segment older than your recovery point objective, and any increase of `ticks_total{result="error"}`:
+
+```yaml
+- alert: MedusaCommitLogArchiverStalled
+  expr: time() - medusa_commitlog_archiver_last_progress_timestamp_seconds > 2 * medusa_commitlog_archiver_interval_seconds
+  for: 2m
+  annotations:
+    summary: "CommitLogArchiver has made no progress for more than 2x the configured interval"
+
+- alert: MedusaCommitLogArchiverNotRunning
+  expr: medusa_commitlog_archiver_running == 0
+  for: 2m
+  annotations:
+    summary: "CommitLogArchiver thread is not running"
+
+- alert: MedusaCommitLogArchivingBehind
+  expr: medusa_commitlog_archiver_oldest_pending_segment_age_seconds > 900  # pick a threshold matching the RPO
+  for: 5m
+  annotations:
+    summary: "The oldest commitlog segment in the spool has waited for archiving longer than the threshold"
+
+- alert: MedusaCommitLogArchiverTickErrors
+  expr: increase(medusa_commitlog_archiver_ticks_total{result="error"}[10m]) > 0
+  annotations:
+    summary: "CommitLogArchiver ticks are failing (details: GetCommitLogArchiveStatus lastError)"
+```
 
 ## Capacity sizing
 
@@ -393,14 +423,12 @@ Commitlog segments are typically 32 to 256 MB, and every segment Cassandra final
 The storage used grows with the write rate of your cluster. As an illustration, a cluster writing 1 GB/s in total
 across all nodes accumulates about 86 TB of raw commitlog data per day (1 GB/s x 86,400 s). Estimate this from your own
 write rate, size object storage accordingly and set a purge window that matches the recovery points you need to keep.
-See section 6.1 of the [design document](superpowers/specs/pitr-design-doc.md).
 
 ## Go client regeneration
 
 The new RPCs, `GetCommitLogArchiveStatus` and `PreparePitrRestore`, are additive and do not change existing messages.
 The k8ssandra-operator must regenerate its Go stubs from the updated `medusa.proto` (using `protoc` with the `grpc-go`
 plugin) to be able to call them, so the Medusa image and the k8ssandra-operator version in use must both support PITR.
-See section 4.10 of the [design document](superpowers/specs/pitr-design-doc.md).
 
 ## Rollout steps
 
