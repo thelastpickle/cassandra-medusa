@@ -13,6 +13,7 @@ RUN microdnf install -y \
         gcc-c++ \
         make \
         wget \
+        jq \
         ca-certificates \
     && microdnf clean all
 
@@ -22,26 +23,12 @@ COPY . /build/
 
 # General requirements
 ENV POETRY_VIRTUALENVS_IN_PROJECT=true
+# Nothing runs pip in the runtime venv, and pip vendors an old setuptools that scanners flag.
+ENV POETRY_VIRTUALENVS_OPTIONS_NO_PIP=true
 RUN pip3 install --ignore-installed --user poetry==2.3.4
 
 # Build medusa itself so we can add the executables in the final image
 RUN cd /build && poetry build && poetry install --without test
-
-# Could be python:slim, but we have a .sh entrypoint
-FROM --platform=linux/${TARGETARCH} registry.access.redhat.com/ubi10/ubi-minimal:latest
-
-# Reuse the architecture argument
-ARG TARGETARCH
-
-## add user
-RUN microdnf install -y shadow-utils \
-    && groupadd -r cassandra --gid=999 && useradd -r -g cassandra --uid=999 --create-home cassandra \
-    && microdnf remove -y shadow-utils \
-    && microdnf clean all
-
-# wget could happen in the build-phase
-RUN microdnf install -y python3 python3-setuptools wget jq findutils \
-    && microdnf clean all
 
 # tini as PID 1 forwards kubelet's SIGTERM; -g sends it to the whole group, so Medusa gets it too.
 # Then download the latest grpc_health_probe binary build for the correct architecture.
@@ -51,12 +38,35 @@ RUN case "$TARGETARCH" in \
         arm64) TINI_SHA256=07952557df20bfd2a95f9bef198b445e006171969499a1d361bd9e6f8e5e0e81 ;; \
         *) echo "no tini checksum for $TARGETARCH" && exit 1 ;; \
     esac \
-    && curl -fsSL --proto "=https" -o /usr/bin/tini "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-${TARGETARCH}" \
-    && echo "${TINI_SHA256}  /usr/bin/tini" | sha256sum -c - \
-    && chmod +x /usr/bin/tini \
+    && curl -fsSL --proto "=https" -o /install/tini "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-${TARGETARCH}" \
+    && echo "${TINI_SHA256}  /install/tini" | sha256sum -c - \
+    && chmod +x /install/tini \
     && curl -s https://api.github.com/repos/grpc-ecosystem/grpc-health-probe/releases/latest \
     | jq --arg TARGETARCH $TARGETARCH -r ' .assets[] | select(.name | contains("linux")) | select(.name | contains($TARGETARCH)) | .browser_download_url' \
-    | xargs -I {} wget -qO/bin/grpc_health_probe {} &&  chmod +x /bin/grpc_health_probe
+    | xargs -I {} wget -qO/install/grpc_health_probe {} &&  chmod +x /install/grpc_health_probe
+
+# The runtime root filesystem is ubi-micro plus only the packages Medusa runs with: no package manager,
+# rpm, curl, jq or wget, and so none of their CVEs. Copying ubi-micro in first keeps its packages in the rpmdb.
+FROM --platform=linux/${TARGETARCH} registry.access.redhat.com/ubi10/ubi-micro:latest AS micro
+FROM --platform=linux/${TARGETARCH} registry.access.redhat.com/ubi10/ubi:latest AS rootfs
+COPY --from=micro / /rootfs
+# Only ensurepip uses the bundled pip wheel, and Medusa never creates a venv at runtime, so drop it.
+RUN dnf install -y --installroot=/rootfs --releasever=10 --setopt=install_weak_deps=0 --nodocs \
+        python3 \
+        gawk \
+        libstdc++ \
+        ca-certificates \
+    && dnf upgrade -y --installroot=/rootfs --releasever=10 --setopt=install_weak_deps=0 --nodocs \
+    && dnf clean all --installroot=/rootfs \
+    && rpm --root=/rootfs -e --nodeps python3-pip-wheel \
+    && groupadd -R /rootfs -r cassandra --gid=999 \
+    && useradd -R /rootfs -r -g cassandra --uid=999 --create-home cassandra
+
+FROM --platform=linux/${TARGETARCH} registry.access.redhat.com/ubi10/ubi-micro:latest
+
+COPY --from=rootfs /rootfs/ /
+COPY --from=base /install/tini /usr/bin/tini
+COPY --from=base /install/grpc_health_probe /bin/grpc_health_probe
 
 USER cassandra
 WORKDIR /home/cassandra
