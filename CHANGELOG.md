@@ -1,5 +1,10 @@
 ## Change Log
 
+### 0.32.1 (2026-12-15) 16:00 +00:00
+
+- Add a build step to k8s Docker build, so we limit the (CVE-heavy) packages present in the result (#1098) (@rzvoncek)
+
+
 ### 0.32.0 (2026-12-02) 16:00 +00:00
 
 Regular changes:
