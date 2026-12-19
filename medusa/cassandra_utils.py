@@ -518,7 +518,12 @@ class Cassandra(object):
 
         def __exit__(self, exc_type, exc_val, exc_tb):
             logging.debug('Cleaning up DSE snapshot')
-            self.delete()
+            try:
+                self.delete()
+            except Exception as e:
+                logging.warning(
+                    'Could not remove DSE snapshot {}: {}. Remove its directory under the DSE metadata folder '
+                    'snapshots/{} by hand'.format(self._tag, e, self._tag))
 
         def find_dirs(self):
             dse_folder = self._parent._dse_metadata_folder
@@ -549,7 +554,12 @@ class Cassandra(object):
         def __exit__(self, exc_type, exc_val, exc_tb):
             if not self._keep_snapshot:
                 logging.debug('Cleaning up Cassandra snapshot')
-                self.delete()
+                try:
+                    self.delete()
+                except Exception as e:
+                    logging.warning(
+                        'Could not clear snapshot {}: {}. Clear it by hand with: nodetool clearsnapshot -t {}'.format(
+                            self._tag, e, self._tag))
             else:
                 logging.debug('Keeping snapshot {}'.format(self._tag))
 
