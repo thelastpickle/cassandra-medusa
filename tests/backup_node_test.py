@@ -15,13 +15,17 @@
 import datetime
 import os
 import pathlib
+import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures.thread import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from medusa import backup_node, config
+from medusa.cassandra_utils import Cassandra
 from medusa.backup_node import BackupMan, check_already_uploaded
 from medusa.config import MedusaConfig, StorageConfig, CassandraConfig, \
     SSHConfig, ChecksConfig, MonitoringConfig, LoggingConfig, GrpcConfig, KubernetesConfig
@@ -326,6 +330,65 @@ class BackupNodeTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SnapshotClearFailureTest(unittest.TestCase):
+
+    def _run_do_backup_with_real_snapshot(self, delete_error=None, upload_error=None):
+        parent = MagicMock()
+        parent.delete_snapshot.side_effect = delete_error
+        snapshot = Cassandra.Snapshot(parent, 'medusa-backup1', False)
+        cassandra = MagicMock()
+        cassandra.create_snapshot.return_value = snapshot
+        node_backup = MagicMock()
+        node_backup.is_dse_6 = False
+        storage = MagicMock()
+        with patch('medusa.backup_node.backup_snapshots', return_value=(1, 0, 0), side_effect=upload_error), \
+                patch('medusa.backup_node.add_backup_finish_to_index') as finish, \
+                patch('medusa.backup_node.set_latest_backup_in_index'), \
+                patch('medusa.backup_node.add_snapshot_time_to_index'):
+            backup_node.do_backup(cassandra, node_backup, storage, False, 1, 'backup1')
+        return finish, parent
+
+    def test_do_backup_completes_when_snapshot_clear_fails(self):
+        delete_error = requests.RequestException('failed to delete snapshot: Query timed out after PT30S')
+        with self.assertLogs(level='WARNING') as logs:
+            finish, parent = self._run_do_backup_with_real_snapshot(delete_error=delete_error)
+        finish.assert_called_once()
+        parent.delete_snapshot.assert_called_once_with('medusa-backup1')
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('medusa-backup1', logs.output[0])
+        self.assertIn('Query timed out after PT30S', logs.output[0])
+        self.assertIn('nodetool clearsnapshot -t medusa-backup1', logs.output[0])
+
+    def test_do_backup_reports_upload_error_when_snapshot_clear_fails_too(self):
+        delete_error = requests.RequestException('failed to delete snapshot')
+        with self.assertRaises(IOError) as ctx:
+            self._run_do_backup_with_real_snapshot(delete_error=delete_error, upload_error=IOError('upload failed'))
+        self.assertEqual('upload failed', str(ctx.exception))
+
+    def test_do_backup_completes_when_dse_snapshot_clear_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot_dir = pathlib.Path(tmp) / 'metadata' / 'snapshots' / 'medusa-backup1'
+            snapshot_dir.mkdir(parents=True)
+            parent = MagicMock()
+            parent._dse_root = pathlib.Path(tmp)
+            parent._dse_metadata_folder = 'metadata'
+            dse = Cassandra.DseSnapshot(parent, 'medusa-backup1')
+            cassandra = MagicMock()
+            cassandra.create_dse_snapshot.return_value = dse
+            node_backup = MagicMock()
+            node_backup.is_dse_6 = True
+            storage = MagicMock()
+            with patch('medusa.backup_node.backup_snapshots', return_value=(1, 0, 0)), \
+                    patch('medusa.backup_node.add_backup_finish_to_index') as finish, \
+                    patch('medusa.backup_node.set_latest_backup_in_index'), \
+                    patch('medusa.backup_node.add_snapshot_time_to_index'), \
+                    patch('medusa.cassandra_utils.shutil.rmtree', side_effect=OSError('denied')), \
+                    self.assertLogs(level='WARNING') as logs:
+                backup_node.do_backup(cassandra, node_backup, storage, False, 1, 'backup1')
+        finish.assert_called_once()
+        self.assertTrue(any('medusa-backup1' in line for line in logs.output))
 
 
 def namedtuple_from_dict(cls, data):
