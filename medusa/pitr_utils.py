@@ -33,7 +33,7 @@ from medusa.storage.node_backup import NodeBackup
 
 COMMITLOGS_FOLDER = 'commitlogs'
 # mv, not cp: the staged segments are throwaway downloads, so moving them into Cassandra's commitlog directory avoids
-# a second copy of every segment on the data volume during replay (design doc 4.8).
+# a second copy of every segment on the data volume during replay (design doc, "Restore").
 RESTORE_COMMAND = '/bin/mv -f %from %to'
 EPOCH_TIMESTAMP_PATTERN = re.compile(r'^\d+(\.\d+)?$')
 
@@ -47,7 +47,7 @@ SNAPSHOT_TIME_RESOLUTION_S = 1
 def _valid_snapshot_time(node_backup: NodeBackup) -> t.Optional[t.Union[int, float]]:
     """
     Returns the snapshot_time of the backup, or None if it is missing or invalid.
-    Never falls back to any other timestamp (e.g. `started`): see design doc 4.5.
+    Never falls back to any other timestamp (e.g. `started`): see design doc, "PITR-capable backups and base selection".
     """
     try:
         snapshot_time = node_backup.snapshot_time
@@ -145,7 +145,7 @@ def find_commitlog_segments(storage: Storage, prefix_path: str, fqdn: str,
     Lists the archived commitlog segments of fqdn that were last modified in
     [after_snapshot_time_s - safety_margin_s, upper_bound_s] (both ends inclusive), sorted ascending by filename.
 
-    Callers pass base_backup.started as after_snapshot_time_s (design doc 4.5).
+    Callers pass base_backup.started as after_snapshot_time_s (design doc, "Restore").
     """
     # same layout the CommitLogArchiver uploads to: <prefix>/<fqdn>/commitlogs/<filename>
     folder = '{}/'.format(Path(prefix_path or '.') / fqdn / COMMITLOGS_FOLDER)
