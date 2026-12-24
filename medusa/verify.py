@@ -68,6 +68,7 @@ def validate_manifest(storage, node_backup, enable_md5_checks):
         manifest = json.loads(node_backup.manifest)
     except Exception:
         logging.error('Unable to read manifest from storage')
+        yield "  - [{}] Unable to read manifest".format(node_backup.manifest_path)
         return
 
     data_path_prefix = storage.storage_driver.get_path_prefix(node_backup.data_path)
