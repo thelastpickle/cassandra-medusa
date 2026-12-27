@@ -441,9 +441,9 @@ class RestoreClusterTest(unittest.TestCase):
             call('CREATE KEYSPACE tlp_stress2'),
             call('DROP MATERIALIZED VIEW IF EXISTS tlp_stress2.random_access_by_value'),
             call('DROP TABLE IF EXISTS tlp_stress2.random_access'),
+            call('DROP TYPE IF EXISTS tlp_stress2.custom_type2'),
             call('DROP TYPE IF EXISTS tlp_stress2.custom_type'),
             call('CREATE TYPE tlp_stress2.custom_type ( id int, value1 text, value2 text ) ...'),
-            call('DROP TYPE IF EXISTS tlp_stress2.custom_type2'),
             call('CREATE TYPE tlp_stress2.custom_type2 ( id int, value1 text, value2 text ) ...'),
             call('CREATE TABLE tlp_stress2.random_access ...'),
             call('CREATE INDEX value_index ON tlp_stress2.random_access (value) ...'),
@@ -451,6 +451,37 @@ class RestoreClusterTest(unittest.TestCase):
         ]
 
         session.execute.assert_has_calls(calls)
+
+    def test_recreate_nested_udts(self):
+        """A type can only be dropped once no other type uses it, and only be created once the types it uses exist"""
+        session = CqlSession(MagicMock())
+        session.execute = Mock()
+        session._session.cluster.metadata.keyspaces = {"ks": Mock()}
+
+        # the driver exports a type after the types it uses, `parse_schema` keeps that order
+        schema = {
+            "create_statement": "CREATE KEYSPACE ks",
+            "indices": {},
+            "materialized_views": {},
+            "tables": {},
+            "uda": {},
+            "udt": {
+                "page": "CREATE TYPE ks.page ( id int )",
+                "field": "CREATE TYPE ks.field ( id int, page frozen<page> )",
+                "answer": "CREATE TYPE ks.answer ( field frozen<field> )",
+            },
+        }
+
+        self.default_restore_job._create_or_recreate_schema_objects(session, "ks", schema)
+
+        assert session.execute.call_args_list == [
+            call('DROP TYPE IF EXISTS ks.answer'),
+            call('DROP TYPE IF EXISTS ks.field'),
+            call('DROP TYPE IF EXISTS ks.page'),
+            call('CREATE TYPE ks.page ( id int )'),
+            call('CREATE TYPE ks.field ( id int, page frozen<page> )'),
+            call('CREATE TYPE ks.answer ( field frozen<field> )'),
+        ]
 
 
 if __name__ == '__main__':

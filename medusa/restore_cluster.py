@@ -486,9 +486,11 @@ class RestoreJob(object):
         for table in keyspace_schema['tables'].items():
             logging.debug("Dropping table {}.{}".format(keyspace, table[0]))
             session.execute("DROP TABLE IF EXISTS {}.{}".format(keyspace, table[0]))
-        for udt in keyspace_schema['udt'].items():
-            # then custom types as they can be used in tables
+        for udt in reversed(keyspace_schema['udt'].items()):
+            # then custom types as they can be used in tables. The schema lists a type after the types it uses,
+            # so go backwards: Cassandra refuses to drop a type that another type still uses
             session.execute("DROP TYPE IF EXISTS {}.{}".format(keyspace, udt[0]))
+        for udt in keyspace_schema['udt'].items():
             # Then we create the missing ones
             session.execute(udt[1])
         for table in keyspace_schema['tables'].items():
