@@ -222,14 +222,15 @@ class AbstractStorage(abc.ABC):
 
     @retry(stop=stop_after_attempt(7), wait=wait_exponential(multiplier=10, max=120))
     def get_blob_content_as_string(self, path: t.Union[Path, str]):
-        blob = self.get_blob(str(path))
+        # not get_blob(), its retries would multiply with the ones here
+        blob = self.get_object(str(path))
         if blob is None:
             return None
         return self.read_blob_as_string(blob)
 
     @retry(stop=stop_after_attempt(7), wait=wait_exponential(multiplier=10, max=120))
     def get_blob_content_as_bytes(self, path: t.Union[Path, str]):
-        blob = self.get_blob(str(path))
+        blob = self.get_object(str(path))
         return self.read_blob_as_bytes(blob)
 
     def read_blob_as_string(self, blob: AbstractBlob, encoding="utf-8") -> str:
