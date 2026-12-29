@@ -101,6 +101,9 @@ logging.getLogger('s3transfer').setLevel(logging.WARNING)
 
 class S3BaseStorage(AbstractStorage):
 
+    # becomes True with the first listing that works, see _is_missing()
+    _has_listed = False
+
     def __init__(self, config):
 
         self.kms_id = None
@@ -280,6 +283,7 @@ class S3BaseStorage(AbstractStorage):
             obj_hash = o['ETag'].replace('"', '')
             blobs.append(AbstractBlob(o['Key'], o['Size'], obj_hash, o['LastModified'], o.get('StorageClass')))
 
+        self._has_listed = True
         return blobs
 
     @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
@@ -373,13 +377,28 @@ class S3BaseStorage(AbstractStorage):
             item_hash = resp['ETag'].replace('"', '')
             return AbstractBlob(object_key, int(resp['ContentLength']), item_hash, resp['LastModified'], None)
         except ClientError as e:
-            if e.response['Error']['Code'] == 'NoSuchKey' or e.response['Error']['Code'] == '404':
+            code = e.response['Error']['Code']
+            if code in ('NoSuchKey', '404') or (code == '403' and self._is_missing(object_key)):
                 logging.debug("[S3 Storage] Object {} not found".format(object_key))
                 raise ObjectDoesNotExistError('Object {} does not exist'.format(object_key))
-            else:
-                # Handle other exceptions if needed
-                logging.error("An error occurred: %s", e)
-                logging.error('Error getting object from s3://{}/{}'.format(self.bucket_name, object_key))
+            # any other error does not mean that the object is missing, purge would delete the files of a good backup
+            logging.error("An error occurred: %s", e)
+            logging.error('Error getting object from s3://{}/{}'.format(self.bucket_name, object_key))
+            raise
+
+    def _is_missing(self, object_key: str) -> bool:
+        """
+        Tells if an object is missing when a HEAD request got a 403.
+        S3 sends a 403 instead of a 404 for a missing object if the credentials do not allow s3:ListBucket, or allow it
+        only for some prefixes. In the latter case, listing the object still works.
+        """
+        try:
+            response = self.s3_client.list_objects_v2(Bucket=self.bucket_name, Prefix=object_key, MaxKeys=1)
+        except ClientError as e:
+            # Backups and restores can work without s3:ListBucket, so a 403 has to keep meaning "missing" for them.
+            # If we were able to list before (purge always does), then this is a failure and not a missing permission.
+            return e.response['Error']['Code'] == 'AccessDenied' and not self._has_listed
+        return all(o['Key'] != object_key for o in response.get('Contents', []))
 
     def __stat_blob(self, key):
         extra_args = {}

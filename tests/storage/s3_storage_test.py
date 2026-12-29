@@ -23,6 +23,7 @@ import tempfile
 
 from unittest.mock import patch, MagicMock, mock_open
 import botocore.utils
+from botocore.exceptions import ClientError
 
 from medusa.storage.s3_base_storage import S3BaseStorage
 from tests.storage.abstract_storage_test import AttributeDict
@@ -554,6 +555,51 @@ class S3StorageTest(unittest.TestCase):
                 self.assertIsNone(blobs[0].storage_class)
                 self.assertEqual('STANDARD', blobs[1].storage_class)
 
+    def test_get_object_returns_none_for_missing_object(self):
+        for code in ('404', 'NoSuchKey'):
+            with self.subTest(code=code):
+                s3_storage = _make_storage_with_failing_head(code)
+                self.assertIsNone(s3_storage.get_object('node1/b1/meta/manifest.json'))
+                s3_storage.s3_client.list_objects_v2.assert_not_called()
+
+    def test_get_object_raises_errors_other_than_missing(self):
+        # purge deletes the files of a backup whose manifest it takes for missing
+        for code in ('400', '403', '500', '503'):
+            with self.subTest(code=code):
+                s3_storage = _make_storage_with_failing_head(code)
+                s3_storage.s3_client.list_objects_v2.return_value = {
+                    'Contents': [{'Key': 'node1/b1/meta/manifest.json'}]
+                }
+                with self.assertRaises(ClientError):
+                    s3_storage.get_object('node1/b1/meta/manifest.json')
+
+    def test_get_object_returns_none_for_403_if_object_is_not_listed(self):
+        # what S3 does if s3:ListBucket is only allowed for some prefixes
+        for contents in ({}, {'Contents': [{'Key': 'node1/b1/meta/manifest.json.bak'}]}):
+            with self.subTest(contents=contents):
+                s3_storage = _make_storage_with_failing_head('403')
+                s3_storage.s3_client.list_objects_v2.return_value = contents
+                self.assertIsNone(s3_storage.get_object('node1/b1/meta/manifest.json'))
+
+    def test_get_object_with_403_and_no_listing(self):
+        # without s3:ListBucket there is no way to tell, backups have to keep working
+        s3_storage = _make_storage_with_failing_head('403')
+        s3_storage.s3_client.list_objects_v2.side_effect = _make_client_error('AccessDenied', 'ListObjectsV2')
+        self.assertIsNone(s3_storage.get_object('node1/b1/meta/schema.cql'))
+
+        # but if listing worked before, the credentials have s3:ListBucket and something else is wrong
+        paginator = s3_storage.s3_client.get_paginator.return_value
+        paginator.paginate.return_value.build_full_result.return_value = {}
+        s3_storage.list_objects('index/')
+        with self.assertRaises(ClientError):
+            s3_storage.get_object('node1/b1/meta/schema.cql')
+
+    def test_get_object_with_403_and_failing_listing(self):
+        s3_storage = _make_storage_with_failing_head('403')
+        s3_storage.s3_client.list_objects_v2.side_effect = _make_client_error('ExpiredToken', 'ListObjectsV2')
+        with self.assertRaises(ClientError):
+            s3_storage.get_object('node1/b1/meta/schema.cql')
+
     def test_compare_with_manifest_matches_single_part(self):
         digest = hashlib.md5(b"some file content", usedforsecurity=False).digest()
         actual_hash = digest.hex()
@@ -582,6 +628,37 @@ class S3StorageTest(unittest.TestCase):
         )
 
         self.assertFalse(matches)
+
+
+def _make_client_error(code, operation):
+    return ClientError({'Error': {'Code': code, 'Message': ''}}, operation)
+
+
+def _make_storage_with_failing_head(code):
+    with patch(BOTOCORE_HTTPSESSION_PATH, return_value=_make_instance_metadata_mock()):
+        with tempfile.NamedTemporaryFile() as empty_file:
+            s3_storage = S3BaseStorage(AttributeDict({
+                'storage_provider': 's3_compatible',
+                'region': 'default',
+                'key_file': empty_file.name,
+                'api_profile': None,
+                'kms_id': None,
+                'sse_c_key': None,
+                'transfer_max_bandwidth': None,
+                'bucket_name': 'whatever-bucket',
+                'secure': 'True',
+                'ssl_verify': 'False',
+                'host': 's3.example.com',
+                'port': '443',
+                'concurrent_transfers': '1',
+                'multipart_chunksize': '5MB',
+                'multipart_max_concurrency': '5',
+                'multi_part_upload_threshold': str(20 * 1024 * 1024),
+                's3_addressing_style': 'path'
+            }))
+    s3_storage.s3_client = MagicMock()
+    s3_storage.s3_client.head_object.side_effect = _make_client_error(code, 'HeadObject')
+    return s3_storage
 
 
 def _make_instance_metadata_mock():
